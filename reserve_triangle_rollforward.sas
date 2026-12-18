@@ -101,7 +101,7 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     %end;
 
     %let old_varname = %sysfunc(getoption(validvarname, keyword));
-    %let stage = _rt%sysfunc(datetime(),hex16.);
+    %let stage = _rt%substr(%sysfunc(datetime(),hex16.),7,10);
     options validvarname=any;
 
     /* Discover the source columns once, in their original order. */
@@ -621,8 +621,8 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
         %end;
 
         %if "%superq(cumulative_year)" = "%superq(target_year)" %then %do;
-            data work.&stage._paid_snapshot(keep=accident_year amount)
-                 work.&stage._incurred_snapshot(keep=accident_year amount);
+            data work.&stage._paid_bal(keep=accident_year amount)
+                 work.&stage._inc_bal(keep=accident_year amount);
                 length year_text paid_year incurred_year $32;
                 array columns[3] _temporary_ (&prior_paid &current_paid &cumulative_incurred);
                 array amounts[3] _temporary_;
@@ -658,12 +658,12 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
                         if accident_year = &target_year and missing(amounts[1]) then amounts[1] = 0;
                         if n(amounts[1],amounts[2]) = 2 then do;
                             amount = amounts[1] + amounts[2];
-                            output work.&stage._paid_snapshot;
+                            output work.&stage._paid_bal;
                         end;
                         /* Use the supplied cumulative incurred amount (5). */
                         if not missing(amounts[3]) then do;
                             amount = amounts[3];
-                            output work.&stage._incurred_snapshot;
+                            output work.&stage._inc_bal;
                         end;
                     end;
                     rc = fetch(dsid);
@@ -672,31 +672,31 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
                 stop;
             run;
             %if &syserr > 4 %then %goto done;
-            %if %length(%superq(paid_source)) = 0 %then %let paid_source = work.&stage._paid_snapshot;
-            %if %length(%superq(incurred_source)) = 0 %then %let incurred_source = work.&stage._incurred_snapshot;
+            %if %length(%superq(paid_source)) = 0 %then %let paid_source = work.&stage._paid_bal;
+            %if %length(%superq(incurred_source)) = 0 %then %let incurred_source = work.&stage._inc_bal;
         %end;
         %else %if %length(%superq(cumulative_year)) = 0 %then
             %put NOTE: The cumulative block year was not found. Set RT_CUMULATIVE_YEAR to use it.;
     %end;
 
     %update_case_triangle(
-        triangle=work.&stage._paid, out=work.&stage._paid_triangle, ldf_out=work.&stage._paid_ldf,
+        triangle=work.&stage._paid, out=work.&stage._paid_tri, ldf_out=work.&stage._paid_ldf,
         valuation_year=&target_year, ay_count=&ay_count, snapshot=&paid_source,
         ldf_max_month=&ldf_max_month, selected=&selected
     );
     %update_case_triangle(
-        triangle=work.&stage._incurred, out=work.&stage._incurred_triangle, ldf_out=work.&stage._incurred_ldf,
+        triangle=work.&stage._incurred, out=work.&stage._inc_tri, ldf_out=work.&stage._inc_ldf,
         valuation_year=&target_year, ay_count=&ay_count, snapshot=&incurred_source,
         ldf_max_month=&ldf_max_month, selected=&selected
     );
-    %if not %sysfunc(exist(work.&stage._paid_triangle,DATA)) or
-        not %sysfunc(exist(work.&stage._incurred_triangle,DATA)) or
+    %if not %sysfunc(exist(work.&stage._paid_tri,DATA)) or
+        not %sysfunc(exist(work.&stage._inc_tri,DATA)) or
         not %sysfunc(exist(work.&stage._paid_ldf,DATA)) or
-        not %sysfunc(exist(work.&stage._incurred_ldf,DATA)) %then %goto done;
+        not %sysfunc(exist(work.&stage._inc_ldf,DATA)) %then %goto done;
 
     data &out;
         length loss_type $8;
-        set work.&stage._paid_triangle(in=paid) work.&stage._incurred_triangle;
+        set work.&stage._paid_tri(in=paid) work.&stage._inc_tri;
         if paid then loss_type = 'PAID';
         else loss_type = 'INCURRED';
     run;
@@ -704,16 +704,16 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
 
     data &ldf_out;
         length loss_type $8;
-        set work.&stage._paid_ldf(in=paid) work.&stage._incurred_ldf;
+        set work.&stage._paid_ldf(in=paid) work.&stage._inc_ldf;
         if paid then loss_type = 'PAID';
         else loss_type = 'INCURRED';
     run;
 
 %done:
     proc datasets library=work nolist nowarn;
-        delete &stage._layout &stage._paid &stage._incurred &stage._paid_snapshot
-               &stage._incurred_snapshot &stage._paid_triangle &stage._incurred_triangle
-               &stage._paid_ldf &stage._incurred_ldf / memtype=data;
+        delete &stage._layout &stage._paid &stage._incurred &stage._paid_bal
+               &stage._inc_bal &stage._paid_tri &stage._inc_tri
+               &stage._paid_ldf &stage._inc_ldf / memtype=data;
     quit;
     options &old_varname;
 %mend;
