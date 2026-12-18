@@ -31,768 +31,935 @@ NOTE: Writing HTML5(EGHTML) Body file: EGHTML
 28         
 29         /* Settings: edit these values before running the program. */
 30         %let rt_input = WORK.'火險賠款準備金測試_0000'n;
-31         %let rt_output = WORK.TRIANGLE_UPDATED;
-32         %let rt_ldf_output = WORK.LDF;
-33         %let rt_valuation_year = ;  /* Blank uses the latest accident year + 1. */
-34         %let rt_ay_count = 10;      /* Detailed accident years, excluding the earlier-years row. */
-35         %let rt_snapshot = ;      /* Optional amount snapshot for a single triangle. */
-36         %let rt_paid_snapshot = ; /* Optional override for the paid target-year diagonal. */
-37         %let rt_incurred_snapshot = ; /* Optional override for the incurred target-year diagonal. */
-38         %let rt_cumulative_year = ;   /* Override if the third block's year is absent from its header. */
-39         %let rt_ldf_max_month = ;  /* Blank uses the end of the detailed AY window. */
-40         %let rt_selected = MEAN;   /* MEAN, TRIMMED or WEIGHTED. */
-41         
-42         /*
-43         Read the imported SAS EG triangle and write separate triangle and LDF tables.
-44         The source uses a character Accident Year (such as <2015) and annual
-45         development columns. The old right-hand factors are recomputed from the new triangle.
-46         Optional SNAPSHOT contains numeric accident_year and amount for the new year-end.
-47         */
-48         %macro update_case_triangle(
-49             triangle=,
-50             out=WORK.TRIANGLE_UPDATED,
-51             ldf_out=WORK.LDF,
-52             valuation_year=,
-53             ay_count=10,
-54             snapshot=,
-55             ldf_max_month=,
-56             selected=MEAN
-57         );
+31         %let rt_large = WORK.'火險賠款準備金測試'n; /* Import the separate large-claim sheet (data format). Blank disables
+31       ! adjustment. */
+32         %let rt_paid_tri = WORK.PAID_TRI;
+33         %let rt_inc_tri = WORK.INC_TRI;
+34         %let rt_paid_ldf = WORK.PAID_LDF;
+35         %let rt_inc_ldf = WORK.INC_LDF;
+36         %let rt_valuation_year = ;  /* Blank uses the cumulative claims year when available. */
+37         %let rt_ay_count = 10;      /* Detailed accident years, excluding the earlier-years row. */
+38         %let rt_snapshot = ;      /* Optional amount snapshot for a single triangle. */
+39         %let rt_paid_snapshot = ; /* Optional override for the paid target-year diagonal. */
+40         %let rt_incurred_snapshot = ; /* Optional override for the incurred target-year diagonal. */
+41         %let rt_cumulative_year = ;   /* Override if the third block's year is absent from its header. */
+42         %let rt_ldf_max_month = ;  /* Blank uses the end of the detailed AY window. */
+43         %let rt_selected = MEAN;   /* MEAN, TRIMMED or WEIGHTED. */
+44         
+45         /*
+46         Read the imported SAS EG triangle and write separate triangle and LDF tables.
+47         The source uses a character Accident Year (such as <2015) and annual
+48         development columns. The old right-hand factors are recomputed from the new triangle.
+49         Optional SNAPSHOT contains numeric accident_year and amount for the new year-end.
+50         */
+51         %macro update_case_triangle(
+52             triangle=,
+53             out=WORK.TRIANGLE_UPDATED,
+54             ldf_out=WORK.LDF,
+55             valuation_year=,
+56             ay_count=10,
 2                                                             SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
 
-58             %local first_year source_year old_varname column_renames year_heading month_labels stage;
-59             %local year_column year_type age_count age_months age_columns age_types;
-60             %local pair_count earlier_columns later_columns factor_columns selected_row;
-61             %local source_name result_name ldf_name snapshot_name;
-62         
-63             %if %length(%superq(triangle)) = 0 or %length(%superq(out)) = 0 or
-64                 %length(%superq(ldf_out)) = 0 %then %do;
-65                 %put ERROR: Set TRIANGLE, OUT and LDF_OUT.;
-66                 %return;
-67             %end;
-68             %let source_name = %upcase(&triangle);
-69             %let result_name = %upcase(&out);
-70             %let ldf_name = %upcase(&ldf_out);
-71             %if %index(&source_name,.) = 0 %then %let source_name = WORK.&source_name;
-72             %if %index(&result_name,.) = 0 %then %let result_name = WORK.&result_name;
-73             %if %index(&ldf_name,.) = 0 %then %let ldf_name = WORK.&ldf_name;
-74             %if &source_name = &result_name or &source_name = &ldf_name or
-75                 &result_name = &ldf_name %then %do;
-76                 %put ERROR: The triangle input and the two output tables must be distinct.;
-77                 %return;
-78             %end;
-79             %if not %sysfunc(exist(&triangle, DATA)) %then %do;
-80                 %put ERROR: The imported triangle table &triangle was not found.;
-81                 %return;
-82             %end;
-83             %if %length(%superq(snapshot)) %then %do;
-84                 %let snapshot_name = %upcase(&snapshot);
-85                 %if %index(&snapshot_name,.) = 0 %then %let snapshot_name = WORK.&snapshot_name;
-86                 %if &snapshot_name = &result_name or &snapshot_name = &ldf_name %then %do;
-87                     %put ERROR: The snapshot table must be different from both output tables.;
-88                     %return;
-89                 %end;
-90                 %if not %sysfunc(exist(&snapshot, DATA)) %then %do;
-91                     %put ERROR: The imported snapshot table &snapshot was not found.;
-92                     %return;
-93                 %end;
-94             %end;
-95         
-96             %if %length(%superq(ay_count)) = 0 %then %let ay_count = 10;
-97             %if %sysfunc(notdigit(%superq(ay_count))) %then %do;
-98                 %put ERROR: AY_COUNT must be a positive integer.;
-99                 %return;
-100            %end;
-101            %if &ay_count = 0 %then %do;
-102                %put ERROR: AY_COUNT must be a positive integer.;
-103                %return;
-104            %end;
-105            %if %length(%superq(valuation_year)) %then %do;
-106                %if %sysfunc(notdigit(%superq(valuation_year))) %then %do;
-107                    %put ERROR: VALUATION_YEAR must be an integer.;
-108                    %return;
-109                %end;
-110            %end;
-111            %if %length(%superq(ldf_max_month)) = 0 %then
-112                %let ldf_max_month = %sysfunc(max(24,%eval(12 * &ay_count)));
-113            %if %sysfunc(notdigit(%superq(ldf_max_month))) %then %do;
-114                %put ERROR: LDF_MAX_MONTH must be an annual development age, such as 120.;
-115                %return;
+57             snapshot=,
+58             cumulative=,
+59             ldf_max_month=,
+60             selected=MEAN,
+61             large=, large_kind=PAID
+62         );
+63             %local first_year source_year old_varname column_renames year_heading month_labels stage;
+64             %local year_column year_type age_count age_months age_columns age_types;
+65             %local pair_count earlier_columns later_columns factor_columns selected_row;
+66             %local source_name result_name ldf_name snapshot_name;
+67         
+68             %if %length(%superq(triangle)) = 0 or %length(%superq(out)) = 0 or
+69                 %length(%superq(ldf_out)) = 0 %then %do;
+70                 %put ERROR: Set TRIANGLE, OUT and LDF_OUT.;
+71                 %return;
+72             %end;
+73             %let source_name = %upcase(&triangle);
+74             %let result_name = %upcase(&out);
+75             %let ldf_name = %upcase(&ldf_out);
+76             %if %index(&source_name,.) = 0 %then %let source_name = WORK.&source_name;
+77             %if %index(&result_name,.) = 0 %then %let result_name = WORK.&result_name;
+78             %if %index(&ldf_name,.) = 0 %then %let ldf_name = WORK.&ldf_name;
+79             %if &source_name = &result_name or &source_name = &ldf_name or
+80                 &result_name = &ldf_name %then %do;
+81                 %put ERROR: The triangle input and the two output tables must be distinct.;
+82                 %return;
+83             %end;
+84             %if not %sysfunc(exist(&triangle, DATA)) %then %do;
+85                 %put ERROR: The imported triangle table &triangle was not found.;
+86                 %return;
+87             %end;
+88             %if %length(%superq(snapshot)) %then %do;
+89                 %let snapshot_name = %upcase(&snapshot);
+90                 %if %index(&snapshot_name,.) = 0 %then %let snapshot_name = WORK.&snapshot_name;
+91                 %if &snapshot_name = &result_name or &snapshot_name = &ldf_name %then %do;
+92                     %put ERROR: The snapshot table must be different from both output tables.;
+93                     %return;
+94                 %end;
+95                 %if not %sysfunc(exist(&snapshot, DATA)) %then %do;
+96                     %put ERROR: The imported snapshot table &snapshot was not found.;
+97                     %return;
+98                 %end;
+99             %end;
+100        
+101            %if %length(%superq(ay_count)) = 0 %then %let ay_count = 10;
+102            %if %sysfunc(notdigit(%superq(ay_count))) %then %do;
+103                %put ERROR: AY_COUNT must be a positive integer.;
+104                %return;
+105            %end;
+106            %if &ay_count = 0 %then %do;
+107                %put ERROR: AY_COUNT must be a positive integer.;
+108                %return;
+109            %end;
+110            %if %length(%superq(valuation_year)) %then %do;
+111                %if %sysfunc(notdigit(%superq(valuation_year))) %then %do;
+112                    %put ERROR: VALUATION_YEAR must be an integer.;
+113                    %return;
+114                %end;
 3                                                             SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
 
-116            %end;
-117            %if &ldf_max_month < 24 or %sysfunc(mod(&ldf_max_month,12)) ne 0 %then %do;
-118                %put ERROR: LDF_MAX_MONTH must be an annual development age, such as 120.;
-119                %return;
-120            %end;
-121        
-122            %let selected = %upcase(&selected);
-123            %if "&selected" = "MEAN" %then %let selected_row = 1;
-124            %else %if "&selected" = "TRIMMED" %then %let selected_row = 2;
-125            %else %if "&selected" = "WEIGHTED" %then %let selected_row = 3;
-126            %else %do;
-127                %put ERROR: SELECTED must be MEAN, TRIMMED or WEIGHTED.;
-128                %return;
-129            %end;
-130        
-131            %let old_varname = %sysfunc(getoption(validvarname, keyword));
-132            %let stage = _rt%sysfunc(datetime(),hex16.);
-133            options validvarname=any;
-134        
-135            /* Discover the source columns once, in their original order. */
-136            data work.&stage._columns;
-137                length source_name $32 source_label $256 source_type $1 target_name $32;
-138                array headings[2] $256 heading_label heading_name;
-139                dsid = open("&triangle", "I");
-140                if dsid <= 0 then do;
-141                    put "ERROR: Unable to open &triangle..";
-142                    stop;
-143                end;
-144        
-145                do source_column = 1 to attrn(dsid, 'nvars');
-146                    source_name = varname(dsid, source_column);
-147                    source_label = varlabel(dsid, source_column);
-148                    source_type = vartype(dsid, source_column);
-149                    heading_name = upcase(source_name);
-150                    heading_label = upcase(source_label);
-151                    dev_month = .;
-152        
-153                    do heading = 1 to dim(headings) while (missing(dev_month));
-154                        if prxmatch('/^(ACCIDENTYEAR|AY)((PAID|INCURRED)(LOSS)?)?[0-9]*$/',
-155                                    compress(headings[heading], , 'kad')) then dev_month = 0;
-156                        else if prxmatch('/^(X|DEV)?[_ ]*[0-9]+[_ ]*(MONTHS?)?$/',
-157                                         strip(headings[heading])) then do;
-158                            months = input(compress(headings[heading], , 'kd'), ?? best32.);
-159                            if months >= 12 and mod(months,12) = 0 then dev_month = months;
-160                        end;
-161                        else if prxmatch('/^[0-9]+[^0-9A-Z]+[0-9]+[_ ]*MONTHS?$/',
-162                                         strip(headings[heading])) then leave;
-163                    end;
-164        
-165                    if not missing(dev_month) then do;
-166                        if dev_month = 0 then target_name = 'year_label';
-167                        else target_name = cats('dev', dev_month);
-168                        output;
-169                    end;
-170                end;
-171                rc = close(dsid);
-172                keep source_column source_name source_label source_type dev_month target_name;
-173                stop;
+115            %end;
+116            %if %length(%superq(ldf_max_month)) = 0 %then
+117                %let ldf_max_month = %sysfunc(max(24,%eval(12 * &ay_count)));
+118            %if %sysfunc(notdigit(%superq(ldf_max_month))) %then %do;
+119                %put ERROR: LDF_MAX_MONTH must be an annual development age, such as 120.;
+120                %return;
+121            %end;
+122            %if &ldf_max_month < 24 or %sysfunc(mod(&ldf_max_month,12)) ne 0 %then %do;
+123                %put ERROR: LDF_MAX_MONTH must be an annual development age, such as 120.;
+124                %return;
+125            %end;
+126        
+127            %let selected = %upcase(&selected);
+128            %if "&selected" = "MEAN" %then %let selected_row = 1;
+129            %else %if "&selected" = "TRIMMED" %then %let selected_row = 2;
+130            %else %if "&selected" = "WEIGHTED" %then %let selected_row = 3;
+131            %else %do;
+132                %put ERROR: SELECTED must be MEAN, TRIMMED or WEIGHTED.;
+133                %return;
+134            %end;
+135        
+136            %let old_varname = %sysfunc(getoption(validvarname, keyword));
+137            %let stage = _rt%substr(%sysfunc(datetime(),hex16.),7,10);
+138            options validvarname=any;
+139        
+140            /* Discover the source columns once, in their original order. */
+141            data work.&stage._columns;
+142                length source_name $32 source_label $256 source_type $1 target_name $32;
+143                array headings[2] $256 heading_label heading_name;
+144                dsid = open("&triangle", "I");
+145                if dsid <= 0 then do;
+146                    put "ERROR: Unable to open &triangle..";
+147                    stop;
+148                end;
+149        
+150                do source_column = 1 to attrn(dsid, 'nvars');
+151                    source_name = varname(dsid, source_column);
+152                    source_label = varlabel(dsid, source_column);
+153                    source_type = vartype(dsid, source_column);
+154                    heading_name = upcase(source_name);
+155                    heading_label = upcase(source_label);
+156                    dev_month = .;
+157        
+158                    do heading = 1 to dim(headings) while (missing(dev_month));
+159                        if prxmatch('/^(ACCIDENTYEAR|AY)((PAID|INCURRED)(LOSS)?)?[0-9]*$/',
+160                                    compress(headings[heading], , 'kad')) then dev_month = 0;
+161                        else if prxmatch('/^(X|DEV)?[_ ]*[0-9]+[_ ]*(MONTHS?)?$/',
+162                                         strip(headings[heading])) then do;
+163                            months = input(compress(headings[heading], , 'kd'), ?? best32.);
+164                            if months >= 12 and mod(months,12) = 0 then dev_month = months;
+165                        end;
+166                        else if prxmatch('/^[0-9]+[^0-9A-Z]+[0-9]+[_ ]*MONTHS?$/',
+167                                         strip(headings[heading])) then leave;
+168                    end;
+169        
+170                    if not missing(dev_month) then do;
+171                        if dev_month = 0 then target_name = 'year_label';
+172                        else target_name = cats('dev', dev_month);
 4                                                             SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
 
-174            run;
-175            %if &syserr > 4 %then %goto finish;
-176        
-177            /* Prefer the first AY column if an imported sheet also contains old LDFs. */
-178            proc sort data=work.&stage._columns equals nodupkey;
-179                by dev_month;
-180            run;
-181            %if &syserr > 4 %then %goto finish;
-182        
-183            proc sql noprint;
-184                select source_column, source_type, quote(trim(coalescec(source_label, source_name)), "'")
-185                into :year_column trimmed, :year_type trimmed, :year_heading trimmed
-186                from work.&stage._columns
-187                where dev_month = 0;
-188        
-189                select count(*) into :age_count trimmed
-190                from work.&stage._columns
-191                where dev_month > 0;
-192        
-193                select dev_month, source_column, quote(source_type, "'")
-194                into :age_months separated by ' ', :age_columns separated by ' ', :age_types separated by ' '
+173                        output;
+174                    end;
+175                end;
+176                rc = close(dsid);
+177                keep source_column source_name source_label source_type dev_month target_name;
+178                stop;
+179            run;
+180            %if &syserr > 4 %then %goto finish;
+181        
+182            /* Prefer the first AY column if an imported sheet also contains old LDFs. */
+183            proc sort data=work.&stage._columns equals nodupkey;
+184                by dev_month;
+185            run;
+186            %if &syserr > 4 %then %goto finish;
+187        
+188            proc sql noprint;
+189                select source_column, source_type, quote(trim(coalescec(source_label, source_name)), "'")
+190                into :year_column trimmed, :year_type trimmed, :year_heading trimmed
+191                from work.&stage._columns
+192                where dev_month = 0;
+193        
+194                select count(*) into :age_count trimmed
 195                from work.&stage._columns
-196                where dev_month > 0
-197                order by dev_month;
-198        
-199                select cats(target_name, '=', nliteral(source_name))
-200                into :column_renames separated by ' '
-201                from work.&stage._columns
-202                where upcase(target_name) ne upcase(source_name);
+196                where dev_month > 0;
+197        
+198                select dev_month, source_column, quote(source_type, "'")
+199                into :age_months separated by ' ', :age_columns separated by ' ', :age_types separated by ' '
+200                from work.&stage._columns
+201                where dev_month > 0
+202                order by dev_month;
 203        
-204                select cats(target_name, '=', quote(catx(' ', dev_month, 'month'), "'"))
-205                into :month_labels separated by ' '
+204                select cats(target_name, '=', nliteral(source_name))
+205                into :column_renames separated by ' '
 206                from work.&stage._columns
-207                where dev_month > 0;
-208            quit;
-209            %if &sqlrc ne 0 %then %goto finish;
-210        
-211            %if %length(%superq(year_column)) = 0 or &age_count = 0 %then %do;
-212                %put ERROR: The imported table must contain an AY column and annual development columns.;
-213                %goto finish;
-214            %end;
-215            %if &year_type ne C %then %do;
-216                %put ERROR: Import Accident Year as character to preserve values such as <2015.;
-217                %goto finish;
-218            %end;
-219        
-220            proc sql noprint;
-221                select earlier.target_name, later.target_name,
-222                       nliteral(cats(earlier.dev_month, '-', later.dev_month, 'month'))
-223                into :earlier_columns separated by ' ', :later_columns separated by ' ',
-224                     :factor_columns separated by ' '
-225                from work.&stage._columns as earlier
-226                inner join work.&stage._columns as later
-227                  on later.dev_month = earlier.dev_month + 12
-228                where earlier.dev_month > 0 and later.dev_month <= &ldf_max_month
-229                order by earlier.dev_month;
-230            quit;
-231            %if &sqlrc ne 0 %then %goto finish;
+207                where upcase(target_name) ne upcase(source_name);
+208        
+209                select cats(target_name, '=', quote(catx(' ', dev_month, 'month'), "'"))
+210                into :month_labels separated by ' '
+211                from work.&stage._columns
+212                where dev_month > 0;
+213            quit;
+214            %if &sqlrc ne 0 %then %goto finish;
+215        
+216            %if %length(%superq(year_column)) = 0 or &age_count = 0 %then %do;
+217                %put ERROR: The imported table must contain an AY column and annual development columns.;
+218                %goto finish;
+219            %end;
+220            %if &year_type ne C %then %do;
+221                %put ERROR: Import Accident Year as character to preserve values such as <2015.;
+222                %goto finish;
+223            %end;
+224        
+225            proc sql noprint;
+226                select earlier.target_name, later.target_name,
+227                       nliteral(cats(earlier.dev_month, '-', later.dev_month, 'month'))
+228                into :earlier_columns separated by ' ', :later_columns separated by ' ',
+229                     :factor_columns separated by ' '
+230                from work.&stage._columns as earlier
 5                                                             SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
 
-232            %let pair_count = &sqlobs;
-233            %if &pair_count = 0 or %length(%superq(factor_columns)) = 0 %then %do;
-234                %put ERROR: No adjacent development columns were found within LDF_MAX_MONTH.;
-235                %goto finish;
-236            %end;
-237        
-238            /* Convert each existing amount to an accident year and a valuation year. */
-239            data work.&stage._history;
-240                length year_value $32;
-241                array development_months[&age_count] _temporary_ (&age_months);
-242                array input_columns[&age_count] _temporary_ (&age_columns);
-243                array input_types[&age_count] $1 _temporary_ (&age_types);
-244        
-245                dsid = open("&triangle", "I");
-246                if dsid <= 0 then do;
-247                    put "ERROR: Unable to open &triangle..";
-248                    stop;
-249                end;
-250                rc = fetch(dsid);
-251                do while (rc = 0);
-252                    year_value = strip(getvarc(dsid, &year_column));
-253                    if not missing(year_value) then do;
-254                        if char(year_value,1) = '<' then do;
-255                            anchor_year = input(substr(year_value,2), ?? best32.) - 1;
-256                            accident_year = 0;
-257                        end;
-258                        else do;
-259                            accident_year = input(year_value, ?? best32.);
-260                            anchor_year = accident_year;
-261                            latest_year = max(latest_year, accident_year);
+231                inner join work.&stage._columns as later
+232                  on later.dev_month = earlier.dev_month + 12
+233                where earlier.dev_month > 0 and later.dev_month <= &ldf_max_month
+234                order by earlier.dev_month;
+235            quit;
+236            %if &sqlrc ne 0 %then %goto finish;
+237            %let pair_count = &sqlobs;
+238            %if &pair_count = 0 or %length(%superq(factor_columns)) = 0 %then %do;
+239                %put ERROR: No adjacent development columns were found within LDF_MAX_MONTH.;
+240                %goto finish;
+241            %end;
+242        
+243            /* Convert each existing amount to an accident year and a valuation year. */
+244            data work.&stage._history;
+245                length year_value $32;
+246                array development_months[&age_count] _temporary_ (&age_months);
+247                array input_columns[&age_count] _temporary_ (&age_columns);
+248                array input_types[&age_count] $1 _temporary_ (&age_types);
+249        
+250                dsid = open("&triangle", "I");
+251                if dsid <= 0 then do;
+252                    put "ERROR: Unable to open &triangle..";
+253                    stop;
+254                end;
+255                rc = fetch(dsid);
+256                do while (rc = 0);
+257                    year_value = strip(getvarc(dsid, &year_column));
+258                    if not missing(year_value) then do;
+259                        if char(year_value,1) = '<' then do;
+260                            anchor_year = input(substr(year_value,2), ?? best32.) - 1;
+261                            accident_year = 0;
 262                        end;
-263        
-264                        if missing(anchor_year) or anchor_year < 1 or int(anchor_year) ne anchor_year then do;
-265                            put "ERROR: Invalid Accident Year value: " year_value;
-266                            rc = close(dsid);
-267                            stop;
-268                        end;
-269        
-270                        do slot = 1 to dim(development_months);
-271                            eval_year = anchor_year + development_months[slot] / 12 - 1;
-272                            if input_types[slot] = 'N' then
-273                                amount = getvarn(dsid, input_columns[slot]);
-274                            else
-275                                amount = input(compress(getvarc(dsid, input_columns[slot]), ','), ?? best32.);
-276                            output;
-277                        end;
-278                    end;
-279                    rc = fetch(dsid);
-280                end;
-281                rc = close(dsid);
-282        
-283                if missing(latest_year) then put 'ERROR: No detailed accident years were found.';
-284                else call symputx('source_year', latest_year, 'L');
-285                keep accident_year eval_year amount;
-286                stop;
-287            run;
-288            %if &syserr > 4 or %length(%superq(source_year)) = 0 %then %goto finish;
-289        
+263                        else do;
+264                            accident_year = input(year_value, ?? best32.);
+265                            anchor_year = accident_year;
+266                            latest_year = max(latest_year, accident_year);
+267                        end;
+268        
+269                        if missing(anchor_year) or anchor_year < 1 or int(anchor_year) ne anchor_year then do;
+270                            put "ERROR: Invalid Accident Year value: " year_value;
+271                            rc = close(dsid);
+272                            stop;
+273                        end;
+274        
+275                        do slot = 1 to dim(development_months);
+276                            eval_year = anchor_year + development_months[slot] / 12 - 1;
+277                            if input_types[slot] = 'N' then
+278                                amount = getvarn(dsid, input_columns[slot]);
+279                            else
+280                                amount = input(compress(getvarc(dsid, input_columns[slot]), ','), ?? best32.);
+281                            output;
+282                        end;
+283                    end;
+284                    rc = fetch(dsid);
+285                end;
+286                rc = close(dsid);
+287        
+288                if missing(latest_year) then put 'ERROR: No detailed accident years were found.';
 6                                                             SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
 
-290            %if %length(%superq(valuation_year)) = 0 %then %let valuation_year = %eval(&source_year + 1);
-291            %if &valuation_year < &source_year %then %do;
-292                %put ERROR: The target year cannot precede the latest detailed accident year.;
-293                %goto finish;
-294            %end;
-295            %let first_year = %eval(&valuation_year - &ay_count + 1);
-296        
-297            data work.&stage._values;
-298                set work.&stage._history(in=historical)
-299                %if %length(%superq(snapshot)) %then %do;
-300                    &snapshot(keep=accident_year amount)
-301                %end;
-302                ;
-303                from_snapshot = not historical;
-304                if historical then do;
-305                    if eval_year < %eval(&first_year - 1) or eval_year > &source_year then delete;
-306                end;
-307                else do;
-308                    if missing(accident_year) or accident_year > &valuation_year then delete;
-309                    eval_year = &valuation_year;
-310                end;
-311                if accident_year < &first_year then accident_year = 0;
-312            run;
-313            %if &syserr > 4 %then %goto finish;
-314        
-315            proc sql;
-316                create table work.&stage._totals as
-317                select accident_year, eval_year, from_snapshot,
-318                       case when count(amount) = count(*) then sum(amount)
-319                            else . end as amount
-320                from work.&stage._values
-321                group by accident_year, eval_year, from_snapshot;
-322            quit;
-323            %if &sqlrc ne 0 %then %goto finish;
-324        
-325            data work.&stage._grid;
-326                array development_months[&age_count] _temporary_ (&age_months);
-327                do accident_year = 0, &first_year to &valuation_year;
-328                    anchor_year = accident_year;
-329                    if accident_year = 0 then anchor_year = &first_year - 1;
-330                    do slot = 1 to dim(development_months);
-331                        dev_month = development_months[slot];
-332                        eval_year = anchor_year + dev_month / 12 - 1;
-333                        output;
-334                    end;
-335                end;
-336                keep accident_year dev_month eval_year;
-337            run;
-338            %if &syserr > 4 %then %goto finish;
-339        
-340            proc sql;
-341                create table work.&stage._long as
-342                select g.accident_year, g.dev_month,
-343                       case when s.from_snapshot = 1 then s.amount
-344                            else h.amount end as amount
-345                from work.&stage._grid as g
-346                left join work.&stage._totals as h
-347                  on g.accident_year = h.accident_year and g.eval_year = h.eval_year
+289                else call symputx('source_year', latest_year, 'L');
+290                keep accident_year eval_year amount;
+291                stop;
+292            run;
+293            %if &syserr > 4 or %length(%superq(source_year)) = 0 %then %goto finish;
+294        
+295            %if %length(%superq(valuation_year)) = 0 %then %let valuation_year = %eval(&source_year + 1);
+296            %if &valuation_year < &source_year %then %do;
+297                %put ERROR: The target year cannot precede the latest detailed accident year.;
+298                %goto finish;
+299            %end;
+300            %let first_year = %eval(&valuation_year - &ay_count + 1);
+301        
+302            data work.&stage._values;
+303                set work.&stage._history(in=historical)
+304                %if %length(%superq(cumulative)) %then %do;
+305                    &cumulative(in=embedded keep=accident_year eval_year amount)
+306                %end;
+307                %if %length(%superq(snapshot)) %then %do;
+308                    &snapshot(keep=accident_year amount)
+309                %end;
+310                ;
+311                if historical then do;
+312                    from_snapshot = 0;
+313                    if eval_year > &source_year then delete;
+314                end;
+315                %if %length(%superq(cumulative)) %then %do;
+316                    else if embedded then from_snapshot = 1;
+317                %end;
+318                else do;
+319                    from_snapshot = 2;
+320                    eval_year = &valuation_year;
+321                end;
+322        
+323                if missing(accident_year) or accident_year > &valuation_year or
+324                   eval_year < %eval(&first_year - 1) or eval_year > &valuation_year then delete;
+325                if accident_year < &first_year then accident_year = 0;
+326            run;
+327            %if &syserr > 4 %then %goto finish;
+328        
+329            proc sql;
+330                create table work.&stage._totals as
+331                select accident_year, eval_year, from_snapshot,
+332                       case when count(amount) = count(*) then sum(amount)
+333                            else . end as amount
+334                from work.&stage._values
+335                group by accident_year, eval_year, from_snapshot;
+336            quit;
+337            %if &sqlrc ne 0 %then %goto finish;
+338        
+339            data work.&stage._grid;
+340                array development_months[&age_count] _temporary_ (&age_months);
+341                do accident_year = 0, &first_year to &valuation_year;
+342                    anchor_year = accident_year;
+343                    if accident_year = 0 then anchor_year = &first_year - 1;
+344                    do slot = 1 to dim(development_months);
+345                        dev_month = development_months[slot];
+346                        eval_year = anchor_year + dev_month / 12 - 1;
 7                                                             SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
 
-348                 and h.from_snapshot = 0
-349                left join work.&stage._totals as s
-350                  on g.accident_year = s.accident_year and g.eval_year = s.eval_year
-351                 and s.from_snapshot = 1
-352                order by g.accident_year, g.dev_month;
-353            quit;
-354            %if &sqlrc ne 0 %then %goto finish;
-355        
-356            proc transpose data=work.&stage._long out=work.&stage._wide(drop=_name_) prefix=dev;
-357                by accident_year;
-358                id dev_month;
-359                var amount;
-360            run;
-361            %if &syserr > 4 %then %goto finish;
-362        
-363            /* Use the numeric rolled triangle directly to produce the LDF table. */
-364            data work.&stage._ldf;
-365                length 'Accident Year'n $32;
-366                set work.&stage._wide end=last_row;
-367                array earlier_amounts[&pair_count] &earlier_columns;
-368                array later_amounts[&pair_count] &later_columns;
-369                array factors[&pair_count] &factor_columns;
-370                format &factor_columns 12.9;
-371                keep 'Accident Year'n &factor_columns;
-372        
-373                array pair_counts[&pair_count] _temporary_;
-374                array factor_sums[&pair_count] _temporary_;
-375                array smallest[&pair_count] _temporary_;
-376                array largest[&pair_count] _temporary_;
-377                array earlier_sums[&pair_count] _temporary_;
-378                array later_sums[&pair_count] _temporary_;
-379        
-380                if accident_year > 0 then do;
-381                    'Accident Year'n = put(accident_year, 4.);
-382                    call missing(of factors[*]);
-383                    do age = 1 to dim(factors);
-384                        earlier = earlier_amounts[age];
-385                        later = later_amounts[age];
-386                        if n(earlier, later) = 2 and earlier ne 0 then do;
-387                            factors[age] = later / earlier;
-388                            pair_counts[age] = sum(pair_counts[age], 1);
-389                            factor_sums[age] = sum(factor_sums[age], factors[age]);
-390                            smallest[age] = min(smallest[age], factors[age]);
-391                            largest[age] = max(largest[age], factors[age]);
-392                            earlier_sums[age] = sum(earlier_sums[age], earlier);
-393                            later_sums[age] = sum(later_sums[age], later);
-394                        end;
-395                    end;
-396                    if n(of factors[*]) > 0 then output;
-397                end;
-398        
-399                if last_row then do;
-400                    do summary = 1 to 4;
-401                        select (summary);
-402                            when (1) 'Accident Year'n = '平均';
-403                            when (2) 'Accident Year'n = '扣最大最小';
-404                            when (3) 'Accident Year'n = '加權平均';
-405                            when (4) 'Accident Year'n = '選定';
+347                        output;
+348                    end;
+349                end;
+350                keep accident_year dev_month eval_year;
+351            run;
+352            %if &syserr > 4 %then %goto finish;
+353        
+354            proc sql;
+355                create table work.&stage._long as
+356                select g.accident_year, g.dev_month,
+357                       case when s.from_snapshot = 2 then s.amount
+358                            when c.from_snapshot = 1 then c.amount
+359                            else h.amount end as amount
+360                from work.&stage._grid as g
+361                left join work.&stage._totals as h
+362                  on g.accident_year = h.accident_year and g.eval_year = h.eval_year
+363                 and h.from_snapshot = 0
+364                left join work.&stage._totals as c
+365                  on g.accident_year = c.accident_year and g.eval_year = c.eval_year
+366                 and c.from_snapshot = 1
+367                left join work.&stage._totals as s
+368                  on g.accident_year = s.accident_year and g.eval_year = s.eval_year
+369                 and s.from_snapshot = 2
+370                order by g.accident_year, g.dev_month;
+371            quit;
+372            %if &sqlrc ne 0 %then %goto finish;
+373        
+374            proc transpose data=work.&stage._long out=work.&stage._wide(drop=_name_) prefix=dev;
+375                by accident_year;
+376                id dev_month;
+377                var amount;
+378            run;
+379            %if &syserr > 4 %then %goto finish;
+380        
+381            /* Adjust only the private LDF basis, never the published triangle. */
+382            %if %length(%superq(large)) %then %do;
+383                proc sql;
+384                    create table work.&stage._basis as
+385                    select t.accident_year, t.dev_month,
+386                           case when missing(t.amount) then .
+387                                else t.amount - coalesce(sum(
+388                                %if &large_kind = PAID %then %do;
+389                                    l.paid
+390                                %end;
+391                                %else %do;
+392                                    l.incurred
+393                                %end;
+394                                ),0) end as amount
+395                    from work.&stage._long t
+396                    left join &large l
+397                      on t.accident_year=l.accident_year
+398                     and t.dev_month=l.dev_month
+399                    group by t.accident_year,t.dev_month,t.amount
+400                    order by t.accident_year,t.dev_month;
+401                quit;
+402                %if &sqlrc ne 0 %then %goto finish;
+403                proc transpose data=work.&stage._basis out=work.&stage._ldfwide(drop=_name_) prefix=dev;
+404                    by accident_year;
 8                                                             SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
 
-406                        end;
-407        
-408                        method = summary;
-409                        if summary = 4 then method = &selected_row;
-410        
-411                        do age = 1 to dim(factors);
-412                            factors[age] = .;
-413                            if pair_counts[age] > 0 then do;
-414                                select (method);
-415                                    when (1) factors[age] = factor_sums[age] / pair_counts[age];
-416                                    when (2) do;
-417                                        if pair_counts[age] >= 3 then
-418                                            factors[age] = (factor_sums[age] - smallest[age] - largest[age])
-419                                                         / (pair_counts[age] - 2);
-420                                    end;
-421                                    when (3) do;
-422                                        if earlier_sums[age] ne 0 then
-423                                            factors[age] = later_sums[age] / earlier_sums[age];
-424                                    end;
-425                                end;
-426                            end;
-427                        end;
-428                        output;
-429                    end;
-430                end;
-431            run;
-432            %if &syserr > 4 %then %goto finish;
-433        
-434            data &out;
-435                length year_label $32;
-436                set work.&stage._wide(rename=(accident_year=_row_key));
-437                if _row_key = 0 then year_label = cats('<', &first_year);
-438                else year_label = put(_row_key, 4.);
-439                label year_label=&year_heading &month_labels;
-440                drop _row_key;
-441                %if %length(%superq(column_renames)) %then %do;
-442                    rename &column_renames;
-443                %end;
-444            run;
-445        
-446            %if &syserr > 4 %then %goto finish;
-447        
-448            data &ldf_out;
-449                set work.&stage._ldf;
-450            run;
+405                    id dev_month;
+406                    var amount;
+407                run;
+408            %end;
+409            %else %do;
+410                data work.&stage._ldfwide;
+411                    set work.&stage._wide;
+412                run;
+413            %end;
+414            %if &syserr > 4 %then %goto finish;
+415        
+416            /* Use the adjusted numeric triangle only for LDF calculations. */
+417            data work.&stage._ldf;
+418                length 'Accident Year'n $32;
+419                set work.&stage._ldfwide end=last_row;
+420                array earlier_amounts[&pair_count] &earlier_columns;
+421                array later_amounts[&pair_count] &later_columns;
+422                array factors[&pair_count] &factor_columns;
+423                format &factor_columns 12.9;
+424                keep 'Accident Year'n &factor_columns;
+425        
+426                array pair_counts[&pair_count] _temporary_;
+427                array factor_sums[&pair_count] _temporary_;
+428                array smallest[&pair_count] _temporary_;
+429                array largest[&pair_count] _temporary_;
+430                array earlier_sums[&pair_count] _temporary_;
+431                array later_sums[&pair_count] _temporary_;
+432        
+433                if accident_year > 0 then do;
+434                    'Accident Year'n = put(accident_year, 4.);
+435                    call missing(of factors[*]);
+436                    do age = 1 to dim(factors);
+437                        earlier = earlier_amounts[age];
+438                        later = later_amounts[age];
+439                        if n(earlier, later) = 2 and earlier ne 0 then do;
+440                            factors[age] = later / earlier;
+441                            pair_counts[age] = sum(pair_counts[age], 1);
+442                            factor_sums[age] = sum(factor_sums[age], factors[age]);
+443                            smallest[age] = min(smallest[age], factors[age]);
+444                            largest[age] = max(largest[age], factors[age]);
+445                            earlier_sums[age] = sum(earlier_sums[age], earlier);
+446                            later_sums[age] = sum(later_sums[age], later);
+447                        end;
+448                    end;
+449                    if n(of factors[*]) > 0 then output;
+450                end;
 451        
-452        %finish:
-453            /* Remove only the work tables created by this run. */
-454            proc datasets library=work nolist nowarn;
-455                delete &stage._columns &stage._history &stage._values &stage._totals &stage._grid
-456                       &stage._long &stage._wide &stage._ldf / memtype=data;
-457            quit;
-458        
-459            options &old_varname;
-460        %mend;
-461        
-462        /* Split adjacent paid, incurred and cumulative sections by their AY headers. */
-463        %macro run_reserve(
+452                if last_row then do;
+453                    do summary = 1 to 4;
+454                        select (summary);
+455                            when (1) 'Accident Year'n = '平均';
+456                            when (2) 'Accident Year'n = '扣最大最小';
+457                            when (3) 'Accident Year'n = '加權平均';
+458                            when (4) 'Accident Year'n = '選定';
+459                        end;
+460        
+461                        method = summary;
+462                        if summary = 4 then method = &selected_row;
 9                                                             SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
 
-464            triangle=, out=, ldf_out=, valuation_year=, ay_count=, snapshot=,
-465            paid_snapshot=, incurred_snapshot=, cumulative_year=, ldf_max_month=, selected=
-466        );
-467            %local stage old_varname input_name output_name ldf_name
-468                   paid_count incurred_count paid_keep incurred_keep paid_renames incurred_renames
-469                   source_year target_year paid_ay incurred_ay cumulative_ay prior_paid current_paid
-470                   cumulative_incurred paid_source incurred_source snapshot_index snapshot_name;
-471        
-472            %if %length(%superq(triangle)) = 0 or %length(%superq(out)) = 0 or
-473                %length(%superq(ldf_out)) = 0 %then %do;
-474                %put ERROR: Set the input triangle and both output tables.;
-475                %return;
-476            %end;
-477            %let input_name = %upcase(&triangle);
-478            %let output_name = %upcase(&out);
-479            %let ldf_name = %upcase(&ldf_out);
-480            %if %index(&input_name,.) = 0 %then %let input_name = WORK.&input_name;
-481            %if %index(&output_name,.) = 0 %then %let output_name = WORK.&output_name;
-482            %if %index(&ldf_name,.) = 0 %then %let ldf_name = WORK.&ldf_name;
-483            %if &input_name = &output_name or &input_name = &ldf_name or
-484                &output_name = &ldf_name %then %do;
-485                %put ERROR: The imported table and the two output tables must be distinct.;
-486                %return;
-487            %end;
-488            %if not %sysfunc(exist(&triangle,DATA)) %then %do;
-489                %put ERROR: The imported table &triangle was not found.;
-490                %return;
-491            %end;
-492        
-493            %do snapshot_index = 1 %to 2;
-494                %if &snapshot_index = 1 %then %let snapshot_name = %upcase(&paid_snapshot);
-495                %else %let snapshot_name = %upcase(&incurred_snapshot);
-496                %if %length(%superq(snapshot_name)) %then %do;
-497                    %if %index(&snapshot_name,.) = 0 %then %let snapshot_name = WORK.&snapshot_name;
-498                    %if &snapshot_name = &output_name or &snapshot_name = &ldf_name %then %do;
-499                        %put ERROR: A snapshot input must be different from both output tables.;
-500                        %return;
-501                    %end;
-502                %end;
-503            %end;
+463        
+464                        do age = 1 to dim(factors);
+465                            factors[age] = .;
+466                            if pair_counts[age] > 0 then do;
+467                                select (method);
+468                                    when (1) factors[age] = factor_sums[age] / pair_counts[age];
+469                                    when (2) do;
+470                                        if pair_counts[age] >= 3 then
+471                                            factors[age] = (factor_sums[age] - smallest[age] - largest[age])
+472                                                         / (pair_counts[age] - 2);
+473                                    end;
+474                                    when (3) do;
+475                                        if earlier_sums[age] ne 0 then
+476                                            factors[age] = later_sums[age] / earlier_sums[age];
+477                                    end;
+478                                end;
+479                            end;
+480                        end;
+481                        output;
+482                    end;
+483                end;
+484            run;
+485            %if &syserr > 4 %then %goto finish;
+486        
+487            data &out;
+488                length year_label $32;
+489                set work.&stage._wide(rename=(accident_year=_row_key));
+490                if _row_key = 0 then year_label = cats('<', &first_year);
+491                else year_label = put(_row_key, 4.);
+492                label year_label=&year_heading &month_labels;
+493                drop _row_key;
+494                %if %length(%superq(column_renames)) %then %do;
+495                    rename &column_renames;
+496                %end;
+497            run;
+498        
+499            %if &syserr > 4 %then %goto finish;
+500        
+501            data &ldf_out;
+502                set work.&stage._ldf;
+503            run;
 504        
-505            %let old_varname = %sysfunc(getoption(validvarname,keyword));
-506            %let stage = _rc%sysfunc(datetime(),hex16.);
-507            options validvarname=any;
-508        
-509            data work.&stage._layout;
-510                length source_name $32 source_label heading $256 target_name $32;
-511                array headings[2] $256 raw_label raw_name;
-512                dsid = open("&triangle","I");
-513                if dsid <= 0 then do;
-514                    put 'ERROR: Could not open the imported claims table.';
-515                    stop;
-516                end;
-517        
-518                do source_column = 1 to attrn(dsid,'NVARS');
-519                    source_name = varname(dsid,source_column);
-520                    source_label = varlabel(dsid,source_column);
-521                    raw_label = upcase(source_label);
+505        %finish:
+506            /* Remove only the work tables created by this run. */
+507            proc datasets library=work nolist nowarn;
+508                delete &stage._columns &stage._history &stage._values &stage._totals &stage._grid
+509                       &stage._long &stage._wide &stage._basis &stage._ldfwide &stage._ldf / memtype=data;
+510            quit;
+511        
+512            options &old_varname;
+513        %mend;
+514        
+515        /* Split adjacent paid, incurred and cumulative sections by their AY headers. */
+516        %macro run_reserve(
+517            triangle=, paid_out=, incurred_out=, paid_ldf_out=, incurred_ldf_out=,
+518            valuation_year=, ay_count=, snapshot=, paid_snapshot=, incurred_snapshot=,
+519            cumulative_year=, ldf_max_month=, selected=, large=
+520        );
 10                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
 
-522                    raw_name = upcase(source_name);
-523                    dev_month = .;
-524                    target_name = '';
-525                    do candidate = 1 to dim(headings) while (missing(dev_month));
-526                        heading = compress(headings[candidate], , 'kad');
-527                        if prxmatch('/^(ACCIDENTYEAR|AY)((PAID|INCURRED)(LOSS)?)?[0-9]*$/',
-528                                    strip(heading)) then do;
-529                            section + 1;
-530                            section_start = source_column;
-531                            dev_month = 0;
-532                            target_name = 'AY';
-533                        end;
-534                        else if prxmatch('/^(X|DEV)?[_ ]*[0-9]+[_ ]*(MONTHS?[_ ]*[0-9]*)?$/',
-535                                         strip(headings[candidate])) then do;
-536                            months = input(prxchange('s/^(X|DEV)?[_ ]*([0-9]+).*$/$2/',1,
-537                                                     strip(headings[candidate])), ?? best32.);
-538                            if months >= 12 and mod(months,12) = 0 then do;
-539                                dev_month = months;
-540                                target_name = cats('dev',months);
-541                            end;
-542                        end;
-543                        else if prxmatch('/^[0-9]+[^0-9A-Z]+[0-9]+[_ ]*MONTHS?$/',
-544                                         strip(headings[candidate])) then leave;
-545                    end;
-546                    if section > 0 then do;
-547                        section_column = source_column - section_start;
-548                        output;
-549                    end;
-550                end;
-551                rc = close(dsid);
-552                keep section section_column source_column source_name source_label dev_month target_name;
-553                stop;
-554            run;
-555            %if &syserr > 4 %then %goto done;
+521            %local stage old_varname names_ok
+522                   paid_count incurred_count paid_keep incurred_keep paid_renames incurred_renames
+523                   source_year target_year paid_ay incurred_ay cumulative_ay prior_paid current_paid
+524                   cumulative_incurred paid_cumulative incurred_cumulative has_cumulative large_long;
+525        
+526            %let names_ok = 0;
+527            data _null_;
+528                length table_name $128;
+529                array settings[8] $32 _temporary_
+530                    ('triangle' 'snapshot' 'paid_snapshot' 'incurred_snapshot'
+531                     'paid_out' 'incurred_out' 'paid_ldf_out' 'incurred_ldf_out');
+532                array tables[8] $128 _temporary_;
+533        
+534                do slot = 1 to dim(settings);
+535                    table_name = upcase(strip(symget(settings[slot])));
+536                    if missing(table_name) then do;
+537                        if slot = 1 or slot > 4 then do;
+538                            put 'ERROR: Set the input triangle and all four output tables.';
+539                            stop;
+540                        end;
+541                    end;
+542                    else do;
+543                        if index(table_name,'.') = 0 then table_name = cats('WORK.',table_name);
+544                        if slot > 4 then do;
+545                            do prior = 1 to slot - 1;
+546                                if table_name = tables[prior] then do;
+547                                    put 'ERROR: Each output needs a distinct name, different from the inputs. '
+548                                        table_name=;
+549                                    stop;
+550                                end;
+551                            end;
+552                        end;
+553                        tables[slot] = table_name;
+554                    end;
+555                end;
 556        
-557            proc sql noprint;
-558                select count(*) into :paid_count trimmed
-559                from work.&stage._layout where section=1 and dev_month>0;
-560                select count(*) into :incurred_count trimmed
-561                from work.&stage._layout where section=2 and dev_month>0;
-562        
-563                select nliteral(source_name)
-564                into :paid_keep separated by ' '
-565                from work.&stage._layout where section=1 and not missing(dev_month);
-566                select cats(nliteral(source_name),'=',target_name)
-567                into :paid_renames separated by ' '
-568                from work.&stage._layout
-569                where section=1 and not missing(dev_month) and upcase(source_name) ne upcase(target_name);
-570                select nliteral(source_name)
-571                into :incurred_keep separated by ' '
-572                from work.&stage._layout where section=2 and not missing(dev_month);
-573                select cats(nliteral(source_name),'=',target_name)
-574                into :incurred_renames separated by ' '
-575                from work.&stage._layout
-576                where section=2 and not missing(dev_month) and upcase(source_name) ne upcase(target_name);
-577        
-578                select coalesce(max(case when section=1 and section_column=0 then source_column end),0),
-579                       coalesce(max(case when section=2 and section_column=0 then source_column end),0),
+557                call symputx('names_ok',1,'L');
+558                stop;
+559            run;
+560            %if &syserr > 4 or &names_ok = 0 %then %return;
+561            %if not %sysfunc(exist(&triangle,DATA)) %then %do;
+562                %put ERROR: The imported table &triangle was not found.;
+563                %return;
+564            %end;
+565        
+566            %let old_varname = %sysfunc(getoption(validvarname,keyword));
+567            /* Leave room for snapshot and triangle suffixes within SAS's 32-byte limit. */
+568            %let stage = _rc%substr(%sysfunc(datetime(),hex16.),7,10);
+569            options validvarname=any;
+570        
+571            /* Large claims: two adjacent equal-width blocks, claim label then annual ages.
+572               Paid is incremental; outstanding is a closing balance.
+573               Blank later cells carry the last known balance and imply no further payment. */
+574            %if %length(%superq(large)) %then %do;
+575                %if not %sysfunc(exist(&large,DATA)) %then %do;
+576                    %put ERROR: Import the large-claim sheet as &large or clear RT_LARGE.;
+577                    %goto done;
+578                %end;
 11                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
 
-580                       coalesce(max(case when section=3 and section_column=0 then source_column end),0),
-581                       coalesce(max(case when section=3 and section_column=1 then source_column end),0),
-582                       coalesce(max(case when section=3 and section_column=3 then source_column end),0),
-583                       coalesce(max(case when section=3 and section_column=5 then source_column end),0)
-584                into :paid_ay trimmed, :incurred_ay trimmed, :cumulative_ay trimmed,
-585                     :prior_paid trimmed, :current_paid trimmed, :cumulative_incurred trimmed
-586                from work.&stage._layout;
-587            quit;
-588            %if &sqlrc ne 0 %then %goto done;
-589        
-590            /* A legacy single triangle still uses the original input and outputs. */
-591            %if &incurred_count = 0 %then %do;
-592                %update_case_triangle(
-593                    triangle=&triangle, out=&out, ldf_out=&ldf_out, valuation_year=&valuation_year,
-594                    ay_count=&ay_count, snapshot=&snapshot, ldf_max_month=&ldf_max_month, selected=&selected
-595                );
-596                %goto done;
-597            %end;
-598            %if &paid_count = 0 %then %do;
-599                %put ERROR: The first AY block does not contain a paid triangle.;
-600                %goto done;
-601            %end;
-602            %if %length(%superq(snapshot)) %then %do;
-603                %put ERROR: For two triangles, use RT_PAID_SNAPSHOT and RT_INCURRED_SNAPSHOT.;
-604                %goto done;
-605            %end;
-606        
-607            data work.&stage._paid;
-608                set &triangle(keep=&paid_keep
-609                    %if %length(%superq(paid_renames)) %then %do;
-610                        rename=(&paid_renames)
-611                    %end;
-612                );
-613            run;
-614            %if &syserr > 4 %then %goto done;
-615        
-616            data work.&stage._incurred;
-617                set &triangle(keep=&incurred_keep
-618                    %if %length(%superq(incurred_renames)) %then %do;
-619                        rename=(&incurred_renames)
-620                    %end;
-621                );
-622            run;
-623            %if &syserr > 4 %then %goto done;
-624        
-625            data _null_;
-626                set work.&stage._paid(keep=AY) work.&stage._incurred(keep=AY) end=last_row;
-627                retain latest;
-628                latest = max(latest, input(strip(AY), ?? best32.));
-629                if last_row and not missing(latest) then call symputx('source_year', latest, 'L');
-630            run;
-631            %if &syserr > 4 or %length(%superq(source_year)) = 0 %then %goto done;
-632        
-633            %let target_year = &valuation_year;
-634            %if %length(%superq(target_year)) = 0 %then %let target_year = %eval(&source_year + 1);
-635            %let paid_source = &paid_snapshot;
-636            %let incurred_source = &incurred_snapshot;
-637        
+579                data work.&stage._large;
+580                    length claim other $256 raw $64;
+581                    dsid=open("&large","I");
+582                    if dsid<=0 then stop;
+583                    nv=attrn(dsid,'NVARS');
+584                    half=nv/2;
+585                    if mod(nv,2) ne 0 or half<2 then do;
+586                        put 'ERROR: Large claims require two equal-width blocks.';
+587                        rc=close(dsid);
+588                        abort cancel;
+589                    end;
+590                    do while(fetch(dsid)=0);
+591                        claim=strip(getvarc(dsid,1));
+592                        if missing(claim) then continue;
+593                        other=strip(getvarc(dsid,half+1));
+594                        if claim ne other then do;
+595                            put 'ERROR: Large paid and outstanding claim labels differ.' claim= other=;
+596                            abort cancel;
+597                        end;
+598                        pos=prxmatch('/[12][0-9]{3}\s*AY/i',claim);
+599                        if pos=0 then do;
+600                            put 'ERROR: Missing accident year in large claim label.' claim=;
+601                            abort cancel;
+602                        end;
+603                        accident_year=input(substr(claim,pos,4),4.);
+604                        paid=0; outstanding=0;
+605                        do slot=2 to half;
+606                            dev_month=12*(slot-1);
+607                            col=slot;
+608                            if vartype(dsid,col)='N' then delta=getvarn(dsid,col);
+609                            else delta=input(compress(getvarc(dsid,col),','),?? best32.);
+610                            col=half+slot;
+611                            if vartype(dsid,col)='N' then balance=getvarn(dsid,col);
+612                            else balance=input(compress(getvarc(dsid,col),','),?? best32.);
+613                            paid=sum(paid,delta);
+614                            if not missing(balance) then outstanding=balance;
+615                            incurred=paid+outstanding;
+616                            output;
+617                        end;
+618                        /* Carry final known balances through all possible detailed AY ages. */
+619                        do dev_month=12*half to max(12*&ay_count,12*half) by 12;
+620                            output;
+621                        end;
+622                    end;
+623                    rc=close(dsid);
+624                    keep accident_year dev_month paid incurred;
+625                    stop;
+626                run;
+627                %if &syserr > 4 %then %goto done;
+628                %let large_long=work.&stage._large;
+629            %end;
+630        
+631            data work.&stage._layout;
+632                length source_name $32 source_label heading $256 target_name $32;
+633                array headings[2] $256 raw_label raw_name;
+634                dsid = open("&triangle","I");
+635                if dsid <= 0 then do;
+636                    put 'ERROR: Could not open the imported claims table.';
 12                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
 
-638            %if &cumulative_ay > 0 and &prior_paid > 0 and &current_paid > 0 and
-639                &cumulative_incurred > 0 %then %do;
-640                %if %length(%superq(cumulative_year)) = 0 %then %do;
-641                    data _null_;
-642                        set work.&stage._layout(where=(section=3 and section_column=3));
-643                        heading = catx(' ', source_label, source_name);
-644                        position = prxmatch('/[12][0-9]{3}/', strip(heading));
-645                        if position > 0 then
-646                            call symputx('cumulative_year', substr(heading,position,4), 'L');
-647                    run;
-648                %end;
-649        
-650                %if "%superq(cumulative_year)" = "%superq(target_year)" %then %do;
-651                    data work.&stage._paid_snapshot(keep=accident_year amount)
-652                         work.&stage._incurred_snapshot(keep=accident_year amount);
-653                        length year_text paid_year incurred_year $32;
-654                        array columns[3] _temporary_ (&prior_paid &current_paid &cumulative_incurred);
-655                        array amounts[3] _temporary_;
-656                        dsid = open("&triangle","I");
-657                        if dsid <= 0 then stop;
-658        
-659                        rc = fetch(dsid);
-660                        do while (rc = 0);
-661                            if vartype(dsid,&cumulative_ay) = 'C' then
-662                                year_text = strip(getvarc(dsid,&cumulative_ay));
-663                            else if not missing(getvarn(dsid,&cumulative_ay)) then
-664                                year_text = strip(put(getvarn(dsid,&cumulative_ay),best12.));
-665                            else year_text = '';
-666        
-667                            if missing(year_text) then do;
-668                                paid_year = strip(getvarc(dsid,&paid_ay));
-669                                incurred_year = strip(getvarc(dsid,&incurred_ay));
-670                                if paid_year = incurred_year then year_text = paid_year;
-671                            end;
-672        
-673                            if char(year_text,1) = '<' then accident_year = 0;
-674                            else accident_year = input(year_text, ?? best32.);
-675        
-676                            if not missing(accident_year) then do;
-677                                do slot = 1 to dim(columns);
-678                                    if vartype(dsid,columns[slot]) = 'N' then
-679                                        amounts[slot] = getvarn(dsid,columns[slot]);
-680                                    else
-681                                        amounts[slot] = input(compress(getvarc(dsid,columns[slot]),','), ?? best32.);
-682                                end;
-683        
-684                                /* (1) + (3); the target AY has no prior-year balance. */
-685                                if accident_year = &target_year and missing(amounts[1]) then amounts[1] = 0;
-686                                if n(amounts[1],amounts[2]) = 2 then do;
-687                                    amount = amounts[1] + amounts[2];
-688                                    output work.&stage._paid_snapshot;
-689                                end;
-690                                /* Use the supplied cumulative incurred amount (5). */
-691                                if not missing(amounts[3]) then do;
-692                                    amount = amounts[3];
-693                                    output work.&stage._incurred_snapshot;
-694                                end;
-695                            end;
+637                    stop;
+638                end;
+639        
+640                do source_column = 1 to attrn(dsid,'NVARS');
+641                    source_name = varname(dsid,source_column);
+642                    source_label = varlabel(dsid,source_column);
+643                    raw_label = upcase(source_label);
+644                    raw_name = upcase(source_name);
+645                    dev_month = .;
+646                    target_name = '';
+647                    do candidate = 1 to dim(headings) while (missing(dev_month));
+648                        heading = compress(headings[candidate], , 'kad');
+649                        if prxmatch('/^(ACCIDENTYEAR|AY)((PAID|INCURRED)(LOSS)?)?[0-9]*$/',
+650                                    strip(heading)) then do;
+651                            section + 1;
+652                            section_start = source_column;
+653                            dev_month = 0;
+654                            target_name = 'AY';
+655                        end;
+656                        else if prxmatch('/^(X|DEV)?[_ ]*[0-9]+[_ ]*(MONTHS?[_ ]*[0-9]*)?$/',
+657                                         strip(headings[candidate])) then do;
+658                            months = input(prxchange('s/^(X|DEV)?[_ ]*([0-9]+).*$/$2/',1,
+659                                                     strip(headings[candidate])), ?? best32.);
+660                            if months >= 12 and mod(months,12) = 0 then do;
+661                                dev_month = months;
+662                                target_name = cats('dev',months);
+663                            end;
+664                        end;
+665                        else if prxmatch('/^[0-9]+[^0-9A-Z]+[0-9]+[_ ]*MONTHS?$/',
+666                                         strip(headings[candidate])) then leave;
+667                    end;
+668                    if section > 0 then do;
+669                        section_column = source_column - section_start;
+670                        output;
+671                    end;
+672                end;
+673                rc = close(dsid);
+674                keep section section_column source_column source_name source_label dev_month target_name;
+675                stop;
+676            run;
+677            %if &syserr > 4 %then %goto done;
+678        
+679            proc sql noprint;
+680                select count(*) into :paid_count trimmed
+681                from work.&stage._layout where section=1 and dev_month>0;
+682                select count(*) into :incurred_count trimmed
+683                from work.&stage._layout where section=2 and dev_month>0;
+684        
+685                select nliteral(source_name)
+686                into :paid_keep separated by ' '
+687                from work.&stage._layout where section=1 and not missing(dev_month);
+688                select cats(nliteral(source_name),'=',target_name)
+689                into :paid_renames separated by ' '
+690                from work.&stage._layout
+691                where section=1 and not missing(dev_month) and upcase(source_name) ne upcase(target_name);
+692                select nliteral(source_name)
+693                into :incurred_keep separated by ' '
+694                from work.&stage._layout where section=2 and not missing(dev_month);
 13                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
 
-696                            rc = fetch(dsid);
-697                        end;
-698                        rc = close(dsid);
-699                        stop;
-700                    run;
-701                    %if &syserr > 4 %then %goto done;
-702                    %if %length(%superq(paid_source)) = 0 %then %let paid_source = work.&stage._paid_snapshot;
-703                    %if %length(%superq(incurred_source)) = 0 %then %let incurred_source = work.&stage._incurred_snapshot;
-704                %end;
-705                %else %if %length(%superq(cumulative_year)) = 0 %then
-706                    %put NOTE: The cumulative block year was not found. Set RT_CUMULATIVE_YEAR to use it.;
-707            %end;
-708        
-709            %update_case_triangle(
-710                triangle=work.&stage._paid, out=work.&stage._paid_triangle, ldf_out=work.&stage._paid_ldf,
-711                valuation_year=&target_year, ay_count=&ay_count, snapshot=&paid_source,
-712                ldf_max_month=&ldf_max_month, selected=&selected
-713            );
-714            %update_case_triangle(
-715                triangle=work.&stage._incurred, out=work.&stage._incurred_triangle, ldf_out=work.&stage._incurred_ldf,
-716                valuation_year=&target_year, ay_count=&ay_count, snapshot=&incurred_source,
-717                ldf_max_month=&ldf_max_month, selected=&selected
-718            );
-719            %if not %sysfunc(exist(work.&stage._paid_triangle,DATA)) or
-720                not %sysfunc(exist(work.&stage._incurred_triangle,DATA)) or
-721                not %sysfunc(exist(work.&stage._paid_ldf,DATA)) or
-722                not %sysfunc(exist(work.&stage._incurred_ldf,DATA)) %then %goto done;
-723        
-724            data &out;
-725                length loss_type $8;
-726                set work.&stage._paid_triangle(in=paid) work.&stage._incurred_triangle;
-727                if paid then loss_type = 'PAID';
-728                else loss_type = 'INCURRED';
-729            run;
-730            %if &syserr > 4 %then %goto done;
-731        
-732            data &ldf_out;
-733                length loss_type $8;
-734                set work.&stage._paid_ldf(in=paid) work.&stage._incurred_ldf;
-735                if paid then loss_type = 'PAID';
-736                else loss_type = 'INCURRED';
-737            run;
-738        
-739        %done:
-740            proc datasets library=work nolist nowarn;
-741                delete &stage._layout &stage._paid &stage._incurred &stage._paid_snapshot
-742                       &stage._incurred_snapshot &stage._paid_triangle &stage._incurred_triangle
-743                       &stage._paid_ldf &stage._incurred_ldf / memtype=data;
-744            quit;
-745            options &old_varname;
-746        %mend;
-747        
-748        %run_reserve(
-749            triangle=&rt_input,
-750            out=&rt_output,
-751            ldf_out=&rt_ldf_output,
-752            valuation_year=&rt_valuation_year,
-753            ay_count=&rt_ay_count,
+695                select cats(nliteral(source_name),'=',target_name)
+696                into :incurred_renames separated by ' '
+697                from work.&stage._layout
+698                where section=2 and not missing(dev_month) and upcase(source_name) ne upcase(target_name);
+699        
+700                select coalesce(max(case when section=1 and section_column=0 then source_column end),0),
+701                       coalesce(max(case when section=2 and section_column=0 then source_column end),0),
+702                       coalesce(max(case when section=3 and section_column=0 then source_column end),0),
+703                       coalesce(max(case when section=3 and section_column=1 then source_column end),0),
+704                       coalesce(max(case when section=3 and section_column=3 then source_column end),0),
+705                       coalesce(max(case when section=3 and section_column=5 then source_column end),0)
+706                into :paid_ay trimmed, :incurred_ay trimmed, :cumulative_ay trimmed,
+707                     :prior_paid trimmed, :current_paid trimmed, :cumulative_incurred trimmed
+708                from work.&stage._layout;
+709            quit;
+710            %if &sqlrc ne 0 %then %goto done;
+711        
+712            /* A legacy single triangle still uses the original input and outputs. */
+713            %if &incurred_count = 0 %then %do;
+714                %update_case_triangle(
+715                    triangle=&triangle, out=&paid_out, ldf_out=&paid_ldf_out, valuation_year=&valuation_year,
+716                    ay_count=&ay_count, snapshot=&snapshot, ldf_max_month=&ldf_max_month, selected=&selected, large=&large_long,
+716      ! large_kind=PAID
+717                );
+718                %goto done;
+719            %end;
+720            %if &paid_count = 0 %then %do;
+721                %put ERROR: The first AY block does not contain a paid triangle.;
+722                %goto done;
+723            %end;
+724            %if %length(%superq(snapshot)) %then %do;
+725                %put ERROR: For two triangles, use RT_PAID_SNAPSHOT and RT_INCURRED_SNAPSHOT.;
+726                %goto done;
+727            %end;
+728        
+729            data work.&stage._paid;
+730                set &triangle(keep=&paid_keep
+731                    %if %length(%superq(paid_renames)) %then %do;
+732                        rename=(&paid_renames)
+733                    %end;
+734                );
+735            run;
+736            %if &syserr > 4 %then %goto done;
+737        
+738            data work.&stage._incurred;
+739                set &triangle(keep=&incurred_keep
+740                    %if %length(%superq(incurred_renames)) %then %do;
+741                        rename=(&incurred_renames)
+742                    %end;
+743                );
+744            run;
+745            %if &syserr > 4 %then %goto done;
+746        
+747            data _null_;
+748                set work.&stage._paid(keep=AY) work.&stage._incurred(keep=AY) end=last_row;
+749                retain latest;
+750                latest = max(latest, input(strip(AY), ?? best32.));
+751                if last_row and not missing(latest) then call symputx('source_year', latest, 'L');
 14                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
 
-754            snapshot=&rt_snapshot,
-755            paid_snapshot=&rt_paid_snapshot,
-756            incurred_snapshot=&rt_incurred_snapshot,
-757            cumulative_year=&rt_cumulative_year,
-758            ldf_max_month=&rt_ldf_max_month,
-759            selected=&rt_selected
-760        );
+752            run;
+753            %if &syserr > 4 or %length(%superq(source_year)) = 0 %then %goto done;
+754        
+755            %let has_cumulative = 0;
+756            %if &cumulative_ay > 0 and &prior_paid > 0 and &current_paid > 0 and
+757                &cumulative_incurred > 0 %then %do;
+758                %let has_cumulative = 1;
+759                %if %length(%superq(cumulative_year)) = 0 %then %do;
+760                    data _null_;
+761                        set work.&stage._layout(where=(section=3 and section_column=3));
+762                        heading = catx(' ', source_label, source_name);
+763                        position = prxmatch('/[12][0-9]{3}/', strip(heading));
+764                        if position > 0 then
+765                            call symputx('cumulative_year', substr(heading,position,4), 'L');
+766                    run;
+767                %end;
+768                %if %length(%superq(cumulative_year)) = 0 %then %do;
+769                    %put ERROR: Set RT_CUMULATIVE_YEAR to the year of the cumulative claims block.;
+770                    %goto done;
+771                %end;
+772                %if %sysfunc(notdigit(%superq(cumulative_year))) %then %do;
+773                    %put ERROR: RT_CUMULATIVE_YEAR must be a year.;
+774                    %goto done;
+775                %end;
+776            %end;
+777        
+778            %let target_year = &valuation_year;
+779            %if %length(%superq(target_year)) = 0 %then %do;
+780                %if &has_cumulative %then %let target_year = %sysfunc(max(&source_year,&cumulative_year));
+781                %else %let target_year = %eval(&source_year + 1);
+782            %end;
+783            %else %if %sysfunc(notdigit(%superq(target_year))) %then %do;
+784                %put ERROR: RT_VALUATION_YEAR must be a year.;
+785                %goto done;
+786            %end;
+787        
+788            %if &has_cumulative %then %do;
+789                %if &cumulative_year <= &target_year %then %do;
+790                    data work.&stage._paid_bal(keep=accident_year eval_year amount)
+791                         work.&stage._inc_bal(keep=accident_year eval_year amount);
+792                        length year_text paid_year incurred_year $32;
+793                        array columns[3] _temporary_ (&prior_paid &current_paid &cumulative_incurred);
+794                        array amounts[3] _temporary_;
+795                        dsid = open("&triangle","I");
+796                        if dsid <= 0 then stop;
+797        
+798                        rc = fetch(dsid);
+799                        do while (rc = 0);
+800                            if vartype(dsid,&cumulative_ay) = 'C' then
+801                                year_text = strip(getvarc(dsid,&cumulative_ay));
+802                            else if not missing(getvarn(dsid,&cumulative_ay)) then
+803                                year_text = strip(put(getvarn(dsid,&cumulative_ay),best12.));
+804                            else year_text = '';
+805        
+806                            if missing(year_text) then do;
+807                                paid_year = strip(getvarc(dsid,&paid_ay));
+808                                incurred_year = strip(getvarc(dsid,&incurred_ay));
+809                                if paid_year = incurred_year then year_text = paid_year;
+15                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
+
+810                            end;
+811        
+812                            if char(year_text,1) = '<' then accident_year = 0;
+813                            else accident_year = input(year_text, ?? best32.);
+814        
+815                            if not missing(accident_year) and accident_year <= &cumulative_year then do;
+816                                eval_year = &cumulative_year;
+817                                do slot = 1 to dim(columns);
+818                                    if vartype(dsid,columns[slot]) = 'N' then
+819                                        amounts[slot] = getvarn(dsid,columns[slot]);
+820                                    else
+821                                        amounts[slot] = input(compress(getvarc(dsid,columns[slot]),','), ?? best32.);
+822                                end;
+823        
+824                                /* (1) + (3); the new AY has no prior-year balance. */
+825                                if accident_year = &cumulative_year and missing(amounts[1]) then amounts[1] = 0;
+826                                if n(amounts[1],amounts[2]) = 2 then do;
+827                                    amount = amounts[1] + amounts[2];
+828                                    output work.&stage._paid_bal;
+829                                end;
+830                                /* Use the supplied cumulative incurred amount (5). */
+831                                if not missing(amounts[3]) then do;
+832                                    amount = amounts[3];
+833                                    output work.&stage._inc_bal;
+834                                end;
+835                            end;
+836                            rc = fetch(dsid);
+837                        end;
+838                        rc = close(dsid);
+839                        stop;
+840                    run;
+841                    %if &syserr > 4 %then %goto done;
+842                    %let paid_cumulative = work.&stage._paid_bal;
+843                    %let incurred_cumulative = work.&stage._inc_bal;
+844                %end;
+845                %else %put NOTE: The cumulative claims year &cumulative_year follows the requested valuation year &target_year.;
+846            %end;
+847        
+848            %update_case_triangle(
+849                triangle=work.&stage._paid, out=work.&stage._paid_tri, ldf_out=work.&stage._paid_ldf,
+850                valuation_year=&target_year, ay_count=&ay_count, snapshot=&paid_snapshot,
+851                cumulative=&paid_cumulative, ldf_max_month=&ldf_max_month, selected=&selected, large=&large_long, large_kind=PAID
+852            );
+853            %update_case_triangle(
+854                triangle=work.&stage._incurred, out=work.&stage._inc_tri, ldf_out=work.&stage._inc_ldf,
+855                valuation_year=&target_year, ay_count=&ay_count, snapshot=&incurred_snapshot,
+856                cumulative=&incurred_cumulative, ldf_max_month=&ldf_max_month, selected=&selected, large=&large_long,
+856      ! large_kind=INCURRED
+857            );
+858            %if not %sysfunc(exist(work.&stage._paid_tri,DATA)) or
+859                not %sysfunc(exist(work.&stage._inc_tri,DATA)) or
+860                not %sysfunc(exist(work.&stage._paid_ldf,DATA)) or
+861                not %sysfunc(exist(work.&stage._inc_ldf,DATA)) %then %goto done;
+862        
+863            data &paid_out;
+864                set work.&stage._paid_tri;
+865            run;
+866            %if &syserr > 4 %then %goto done;
+16                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
+
+867        
+868            data &incurred_out;
+869                set work.&stage._inc_tri;
+870            run;
+871            %if &syserr > 4 %then %goto done;
+872        
+873            data &paid_ldf_out;
+874                set work.&stage._paid_ldf;
+875            run;
+876            %if &syserr > 4 %then %goto done;
+877        
+878            data &incurred_ldf_out;
+879                set work.&stage._inc_ldf;
+880            run;
+881        
+882        %done:
+883            proc datasets library=work nolist nowarn;
+884                delete &stage._layout &stage._paid &stage._incurred &stage._paid_bal
+885                       &stage._inc_bal &stage._large &stage._paid_tri &stage._inc_tri
+886                       &stage._paid_ldf &stage._inc_ldf / memtype=data;
+887            quit;
+888            options &old_varname;
+889        %mend;
+890        
+891        %run_reserve(
+892            triangle=&rt_input,
+893            paid_out=&rt_paid_tri,
+894            incurred_out=&rt_inc_tri,
+895            paid_ldf_out=&rt_paid_ldf,
+896            incurred_ldf_out=&rt_inc_ldf,
+897            valuation_year=&rt_valuation_year,
+898            ay_count=&rt_ay_count,
+899            snapshot=&rt_snapshot,
+900            paid_snapshot=&rt_paid_snapshot,
+901            incurred_snapshot=&rt_incurred_snapshot,
+902            cumulative_year=&rt_cumulative_year,
+903            ldf_max_month=&rt_ldf_max_month,
+904            selected=&rt_selected,
+905            large=&rt_large
+906        );
+
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.00 秒
+      cpu time            0.01 秒
+      
 
 
-
-NOTE: The data set WORK._RC41DF7D51F7076C8B_LAYOUT has 30 observations and 7 variables.
+NOTE: Variable raw is uninitialized.
+NOTE: The data set WORK._RC53BD02B021_LARGE has 84 observations and 4 variables.
 NOTE: DATA 陳述式 used (Total process time):
       real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+
+NOTE: The data set WORK._RC53BD02B021_LAYOUT has 30 observations and 7 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+17                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
+
       cpu time            0.01 秒
       
 
@@ -810,20 +977,20 @@ NOTE: A CASE expression has no ELSE clause. Cases not accounted for by the WHEN 
       expression.
 NOTE: PROCEDURE SQL used (Total process time):
       real time           0.01 秒
-      cpu time            0.00 秒
-      
-
-
-NOTE: There were 11 observations read from the data set WORK.'火險賠款準備金測試_0000'n.
-NOTE: The data set WORK._RC41DF7D51F7076C8B_PAID has 11 observations and 12 variables.
-NOTE: DATA 陳述式 used (Total process time):
-      real time           0.00 秒
       cpu time            0.01 秒
       
 
 
 NOTE: There were 11 observations read from the data set WORK.'火險賠款準備金測試_0000'n.
-NOTE: The data set WORK._RC41DF7D51F7076C8B_INCURRED has 11 observations and 12 variables.
+NOTE: The data set WORK._RC53BD02B021_PAID has 11 observations and 12 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+
+NOTE: There were 11 observations read from the data set WORK.'火險賠款準備金測試_0000'n.
+NOTE: The data set WORK._RC53BD02B021_INCURRED has 11 observations and 12 variables.
 NOTE: DATA 陳述式 used (Total process time):
       real time           0.01 秒
       cpu time            0.00 秒
@@ -832,18 +999,16 @@ NOTE: DATA 陳述式 used (Total process time):
 
 NOTE: Missing values were generated as a result of performing an operation on missing values.
       Each place is given by: (Number of times) at (Line):(Column).
-      1 於 760:145   
-NOTE: There were 11 observations read from the data set WORK._RC41DF7D51F7076C8B_PAID.
-NOTE: There were 11 observations read from the data set WORK._RC41DF7D51F7076C8B_INCURRED.
+      1 於 906:145   
+NOTE: There were 11 observations read from the data set WORK._RC53BD02B021_PAID.
+NOTE: There were 11 observations read from the data set WORK._RC53BD02B021_INCURRED.
 NOTE: DATA 陳述式 used (Total process time):
       real time           0.00 秒
       cpu time            0.00 秒
-15                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
-
       
 
 
-NOTE: There were 1 observations read from the data set WORK._RC41DF7D51F7076C8B_LAYOUT.
+NOTE: There were 1 observations read from the data set WORK._RC53BD02B021_LAYOUT.
       WHERE (section=3) and (section_column=3);
 NOTE: DATA 陳述式 used (Total process time):
       real time           0.00 秒
@@ -851,203 +1016,280 @@ NOTE: DATA 陳述式 used (Total process time):
       
 
 
-NOTE: The data set WORK._RT41DF7D51F70D1EB8_COLUMNS has 12 observations and 6 variables.
-NOTE: DATA 陳述式 used (Total process time):
-      real time           0.01 秒
-      cpu time            0.00 秒
-      
-
-
-NOTE: There were 12 observations read from the data set WORK._RT41DF7D51F70D1EB8_COLUMNS.
-NOTE: 0 observations with duplicate key values were deleted.
-NOTE: The data set WORK._RT41DF7D51F70D1EB8_COLUMNS has 12 observations and 6 variables.
-NOTE: PROCEDURE SORT used (Total process time):
-      real time           0.01 秒
-      cpu time            0.01 秒
-      
-
-NOTE: PROCEDURE SQL used (Total process time):
-      real time           0.00 秒
-      cpu time            0.00 秒
-      
-
-NOTE: The query as specified involves ordering by an item that doesn't appear in its SELECT clause.
-NOTE: PROCEDURE SQL used (Total process time):
-      real time           0.02 秒
-      cpu time            0.01 秒
-      
-
-
-NOTE: The data set WORK._RT41DF7D51F70D1EB8_HISTORY has 121 observations and 3 variables.
-NOTE: DATA 陳述式 used (Total process time):
-      real time           0.01 秒
-      cpu time            0.01 秒
-      
-
-
-NOTE: There were 121 observations read from the data set WORK._RT41DF7D51F70D1EB8_HISTORY.
-NOTE: The data set WORK._RT41DF7D51F70D1EB8_VALUES has 65 observations and 4 variables.
-NOTE: DATA 陳述式 used (Total process time):
-      real time           0.01 秒
-      cpu time            0.00 秒
-      
-
-NOTE: Table WORK._RT41DF7D51F70D1EB8_TOTALS created, with 55 rows and 4 columns.
-
-NOTE: PROCEDURE SQL used (Total process time):
-      real time           0.01 秒
-      cpu time            0.00 秒
-      
-16                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
-
-
-
-NOTE: The data set WORK._RT41DF7D51F70D1EB8_GRID has 121 observations and 3 variables.
-NOTE: DATA 陳述式 used (Total process time):
-      real time           0.01 秒
-      cpu time            0.00 秒
-      
-
-NOTE: Table WORK._RT41DF7D51F70D1EB8_LONG created, with 121 rows and 3 columns.
-
-NOTE: PROCEDURE SQL used (Total process time):
-      real time           0.03 秒
-      cpu time            0.04 秒
-      
-
-
-NOTE: There were 121 observations read from the data set WORK._RT41DF7D51F70D1EB8_LONG.
-NOTE: The data set WORK._RT41DF7D51F70D1EB8_WIDE has 11 observations and 12 variables.
-NOTE: PROCEDURE TRANSPOSE used (Total process time):
-      real time           0.02 秒
-      cpu time            0.03 秒
-      
-
-
-NOTE: There were 11 observations read from the data set WORK._RT41DF7D51F70D1EB8_WIDE.
-NOTE: The data set WORK._RT41DF7D51F70D1EB8_LDF has 12 observations and 10 variables.
-NOTE: DATA 陳述式 used (Total process time):
-      real time           0.01 秒
-      cpu time            0.01 秒
-      
-
-NOTE: Line generated by the macro variable "OUT".
-760         work._rc41DF7D51F7076C8B_paid_triangle
-            ______________________________________
-            307
-
-ERROR 307-185: The data set name cannot have more than 32 bytes.
-
-NOTE: The SAS System stopped processing this step because of errors.
-NOTE: DATA 陳述式 used (Total process time):
-      real time           0.00 秒
-      cpu time            0.00 秒
-      
-
-
-NOTE: Deleting WORK._RT41DF7D51F70D1EB8_COLUMNS (memtype=DATA).
-NOTE: Deleting WORK._RT41DF7D51F70D1EB8_HISTORY (memtype=DATA).
-NOTE: Deleting WORK._RT41DF7D51F70D1EB8_VALUES (memtype=DATA).
-NOTE: Deleting WORK._RT41DF7D51F70D1EB8_TOTALS (memtype=DATA).
-NOTE: Deleting WORK._RT41DF7D51F70D1EB8_GRID (memtype=DATA).
-NOTE: Deleting WORK._RT41DF7D51F70D1EB8_LONG (memtype=DATA).
-NOTE: Deleting WORK._RT41DF7D51F70D1EB8_WIDE (memtype=DATA).
-NOTE: Deleting WORK._RT41DF7D51F70D1EB8_LDF (memtype=DATA).
-NOTE: PROCEDURE DATASETS used (Total process time):
-      real time           0.04 秒
-      cpu time            0.01 秒
-      
-
-17                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
-
-
-NOTE: The data set WORK._RT41DF7D51F721999A_COLUMNS has 12 observations and 6 variables.
-NOTE: DATA 陳述式 used (Total process time):
-      real time           0.01 秒
-      cpu time            0.00 秒
-      
-
-
-NOTE: There were 12 observations read from the data set WORK._RT41DF7D51F721999A_COLUMNS.
-NOTE: 0 observations with duplicate key values were deleted.
-NOTE: The data set WORK._RT41DF7D51F721999A_COLUMNS has 12 observations and 6 variables.
-NOTE: PROCEDURE SORT used (Total process time):
-      real time           0.01 秒
-      cpu time            0.00 秒
-      
-
-NOTE: PROCEDURE SQL used (Total process time):
-      real time           0.00 秒
-      cpu time            0.00 秒
-      
-
-NOTE: The query as specified involves ordering by an item that doesn't appear in its SELECT clause.
-NOTE: PROCEDURE SQL used (Total process time):
-      real time           0.01 秒
-      cpu time            0.01 秒
-      
-
-
-NOTE: The data set WORK._RT41DF7D51F721999A_HISTORY has 121 observations and 3 variables.
-NOTE: DATA 陳述式 used (Total process time):
-      real time           0.01 秒
-      cpu time            0.01 秒
-      
-
-
-NOTE: There were 121 observations read from the data set WORK._RT41DF7D51F721999A_HISTORY.
-NOTE: The data set WORK._RT41DF7D51F721999A_VALUES has 65 observations and 4 variables.
-NOTE: DATA 陳述式 used (Total process time):
-      real time           0.01 秒
-      cpu time            0.01 秒
-      
-
-NOTE: Table WORK._RT41DF7D51F721999A_TOTALS created, with 55 rows and 4 columns.
-
-NOTE: PROCEDURE SQL used (Total process time):
-      real time           0.01 秒
-      cpu time            0.01 秒
-      
-
-
-NOTE: The data set WORK._RT41DF7D51F721999A_GRID has 121 observations and 3 variables.
-NOTE: DATA 陳述式 used (Total process time):
-      real time           0.00 秒
-      cpu time            0.00 秒
-      
-
-NOTE: Table WORK._RT41DF7D51F721999A_LONG created, with 121 rows and 3 columns.
-
+NOTE: The data set WORK._RC53BD02B021_PAID_BAL has 11 observations and 3 variables.
+NOTE: The data set WORK._RC53BD02B021_INC_BAL has 11 observations and 3 variables.
 18                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
 
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.02 秒
+      cpu time            0.01 秒
+      
+
+
+NOTE: The data set WORK._RT53BD0BA5E3_COLUMNS has 12 observations and 6 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+
+NOTE: There were 12 observations read from the data set WORK._RT53BD0BA5E3_COLUMNS.
+NOTE: 0 observations with duplicate key values were deleted.
+NOTE: The data set WORK._RT53BD0BA5E3_COLUMNS has 12 observations and 6 variables.
+NOTE: PROCEDURE SORT used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
 NOTE: PROCEDURE SQL used (Total process time):
-      real time           0.03 秒
+      real time           0.00 秒
+      cpu time            0.00 秒
+      
+
+NOTE: The query as specified involves ordering by an item that doesn't appear in its SELECT clause.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.02 秒
       cpu time            0.00 秒
       
 
 
-NOTE: There were 121 observations read from the data set WORK._RT41DF7D51F721999A_LONG.
-NOTE: The data set WORK._RT41DF7D51F721999A_WIDE has 11 observations and 12 variables.
+NOTE: The data set WORK._RT53BD0BA5E3_HISTORY has 121 observations and 3 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+
+NOTE: There were 121 observations read from the data set WORK._RT53BD0BA5E3_HISTORY.
+NOTE: There were 11 observations read from the data set WORK._RC53BD02B021_PAID_BAL.
+NOTE: The data set WORK._RT53BD0BA5E3_VALUES has 77 observations and 4 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.00 秒
+      
+
+NOTE: Table WORK._RT53BD0BA5E3_TOTALS created, with 77 rows and 4 columns.
+
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.01 秒
+      cpu time            0.00 秒
+      
+
+
+NOTE: The data set WORK._RT53BD0BA5E3_GRID has 121 observations and 3 variables.
+NOTE: DATA 陳述式 used (Total process time):
+19                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
+
+      real time           0.01 秒
+      cpu time            0.00 秒
+      
+
+NOTE: Table WORK._RT53BD0BA5E3_LONG created, with 121 rows and 3 columns.
+
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.02 秒
+      cpu time            0.03 秒
+      
+
+
+NOTE: There were 121 observations read from the data set WORK._RT53BD0BA5E3_LONG.
+NOTE: The data set WORK._RT53BD0BA5E3_WIDE has 11 observations and 12 variables.
+NOTE: PROCEDURE TRANSPOSE used (Total process time):
+      real time           0.02 秒
+      cpu time            0.01 秒
+      
+
+NOTE: Table WORK._RT53BD0BA5E3_BASIS created, with 121 rows and 3 columns.
+
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.02 秒
+      cpu time            0.01 秒
+      
+
+
+NOTE: There were 121 observations read from the data set WORK._RT53BD0BA5E3_BASIS.
+NOTE: The data set WORK._RT53BD0BA5E3_LDFWIDE has 11 observations and 12 variables.
+NOTE: PROCEDURE TRANSPOSE used (Total process time):
+      real time           0.02 秒
+      cpu time            0.00 秒
+      
+
+
+NOTE: There were 11 observations read from the data set WORK._RT53BD0BA5E3_LDFWIDE.
+NOTE: The data set WORK._RT53BD0BA5E3_LDF has 13 observations and 10 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.02 秒
+      cpu time            0.00 秒
+      
+
+
+NOTE: There were 11 observations read from the data set WORK._RT53BD0BA5E3_WIDE.
+NOTE: The data set WORK._RC53BD02B021_PAID_TRI has 11 observations and 12 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.00 秒
+      
+
+
+NOTE: There were 13 observations read from the data set WORK._RT53BD0BA5E3_LDF.
+NOTE: The data set WORK._RC53BD02B021_PAID_LDF has 13 observations and 10 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+20                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
+
+
+NOTE: Deleting WORK._RT53BD0BA5E3_COLUMNS (memtype=DATA).
+NOTE: Deleting WORK._RT53BD0BA5E3_HISTORY (memtype=DATA).
+NOTE: Deleting WORK._RT53BD0BA5E3_VALUES (memtype=DATA).
+NOTE: Deleting WORK._RT53BD0BA5E3_TOTALS (memtype=DATA).
+NOTE: Deleting WORK._RT53BD0BA5E3_GRID (memtype=DATA).
+NOTE: Deleting WORK._RT53BD0BA5E3_LONG (memtype=DATA).
+NOTE: Deleting WORK._RT53BD0BA5E3_WIDE (memtype=DATA).
+NOTE: Deleting WORK._RT53BD0BA5E3_BASIS (memtype=DATA).
+NOTE: Deleting WORK._RT53BD0BA5E3_LDFWIDE (memtype=DATA).
+NOTE: Deleting WORK._RT53BD0BA5E3_LDF (memtype=DATA).
+NOTE: PROCEDURE DATASETS used (Total process time):
+      real time           0.05 秒
+      cpu time            0.03 秒
+      
+
+
+NOTE: The data set WORK._RT53BD25B22D_COLUMNS has 12 observations and 6 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.00 秒
+      
+
+
+NOTE: There were 12 observations read from the data set WORK._RT53BD25B22D_COLUMNS.
+NOTE: 0 observations with duplicate key values were deleted.
+NOTE: The data set WORK._RT53BD25B22D_COLUMNS has 12 observations and 6 variables.
+NOTE: PROCEDURE SORT used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.00 秒
+      cpu time            0.00 秒
+      
+
+NOTE: The query as specified involves ordering by an item that doesn't appear in its SELECT clause.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.02 秒
+      cpu time            0.00 秒
+      
+
+
+NOTE: The data set WORK._RT53BD25B22D_HISTORY has 121 observations and 3 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.00 秒
+      
+
+
+NOTE: There were 121 observations read from the data set WORK._RT53BD25B22D_HISTORY.
+NOTE: There were 11 observations read from the data set WORK._RC53BD02B021_INC_BAL.
+NOTE: The data set WORK._RT53BD25B22D_VALUES has 77 observations and 4 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.00 秒
+      
+21                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
+
+
+NOTE: Table WORK._RT53BD25B22D_TOTALS created, with 77 rows and 4 columns.
+
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.02 秒
+      cpu time            0.01 秒
+      
+
+
+NOTE: The data set WORK._RT53BD25B22D_GRID has 121 observations and 3 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+NOTE: Table WORK._RT53BD25B22D_LONG created, with 121 rows and 3 columns.
+
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.03 秒
+      cpu time            0.03 秒
+      
+
+
+NOTE: There were 121 observations read from the data set WORK._RT53BD25B22D_LONG.
+NOTE: The data set WORK._RT53BD25B22D_WIDE has 11 observations and 12 variables.
+NOTE: PROCEDURE TRANSPOSE used (Total process time):
+      real time           0.02 秒
+      cpu time            0.03 秒
+      
+
+NOTE: Table WORK._RT53BD25B22D_BASIS created, with 121 rows and 3 columns.
+
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.02 秒
+      cpu time            0.01 秒
+      
+
+
+NOTE: There were 121 observations read from the data set WORK._RT53BD25B22D_BASIS.
+NOTE: The data set WORK._RT53BD25B22D_LDFWIDE has 11 observations and 12 variables.
 NOTE: PROCEDURE TRANSPOSE used (Total process time):
       real time           0.02 秒
       cpu time            0.01 秒
       
 
 
-NOTE: There were 11 observations read from the data set WORK._RT41DF7D51F721999A_WIDE.
-NOTE: The data set WORK._RT41DF7D51F721999A_LDF has 12 observations and 10 variables.
+NOTE: There were 11 observations read from the data set WORK._RT53BD25B22D_LDFWIDE.
+NOTE: The data set WORK._RT53BD25B22D_LDF has 13 observations and 10 variables.
 NOTE: DATA 陳述式 used (Total process time):
       real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+
+NOTE: There were 11 observations read from the data set WORK._RT53BD25B22D_WIDE.
+NOTE: The data set WORK._RC53BD02B021_INC_TRI has 11 observations and 12 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+22                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
+
       cpu time            0.00 秒
       
 
-NOTE: Line generated by the macro variable "OUT".
-760         work._rc41DF7D51F7076C8B_incurred_triangle
-            __________________________________________
-            307
 
-ERROR 307-185: The data set name cannot have more than 32 bytes.
+NOTE: There were 13 observations read from the data set WORK._RT53BD25B22D_LDF.
+NOTE: The data set WORK._RC53BD02B021_INC_LDF has 13 observations and 10 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
 
+
+NOTE: Deleting WORK._RT53BD25B22D_COLUMNS (memtype=DATA).
+NOTE: Deleting WORK._RT53BD25B22D_HISTORY (memtype=DATA).
+NOTE: Deleting WORK._RT53BD25B22D_VALUES (memtype=DATA).
+NOTE: Deleting WORK._RT53BD25B22D_TOTALS (memtype=DATA).
+NOTE: Deleting WORK._RT53BD25B22D_GRID (memtype=DATA).
+NOTE: Deleting WORK._RT53BD25B22D_LONG (memtype=DATA).
+NOTE: Deleting WORK._RT53BD25B22D_WIDE (memtype=DATA).
+NOTE: Deleting WORK._RT53BD25B22D_BASIS (memtype=DATA).
+NOTE: Deleting WORK._RT53BD25B22D_LDFWIDE (memtype=DATA).
+NOTE: Deleting WORK._RT53BD25B22D_LDF (memtype=DATA).
+NOTE: PROCEDURE DATASETS used (Total process time):
+      real time           0.05 秒
+      cpu time            0.06 秒
+      
+
+
+ERROR: You cannot 開啟 WORK.PAID_TRI.DATA 用於 輸出 存取 具有 成員 層控制 because WORK.PAID_TRI.DATA 由 您 使用中 在資源環境 IOM 
+ROOT COMP ENV 中.
 NOTE: The SAS System stopped processing this step because of errors.
 NOTE: DATA 陳述式 used (Total process time):
       real time           0.00 秒
@@ -1055,42 +1297,35 @@ NOTE: DATA 陳述式 used (Total process time):
       
 
 
-NOTE: Deleting WORK._RT41DF7D51F721999A_COLUMNS (memtype=DATA).
-NOTE: Deleting WORK._RT41DF7D51F721999A_HISTORY (memtype=DATA).
-NOTE: Deleting WORK._RT41DF7D51F721999A_VALUES (memtype=DATA).
-NOTE: Deleting WORK._RT41DF7D51F721999A_TOTALS (memtype=DATA).
-NOTE: Deleting WORK._RT41DF7D51F721999A_GRID (memtype=DATA).
-NOTE: Deleting WORK._RT41DF7D51F721999A_LONG (memtype=DATA).
-NOTE: Deleting WORK._RT41DF7D51F721999A_WIDE (memtype=DATA).
-NOTE: Deleting WORK._RT41DF7D51F721999A_LDF (memtype=DATA).
+NOTE: Deleting WORK._RC53BD02B021_LAYOUT (memtype=DATA).
+NOTE: Deleting WORK._RC53BD02B021_PAID (memtype=DATA).
+NOTE: Deleting WORK._RC53BD02B021_INCURRED (memtype=DATA).
+NOTE: Deleting WORK._RC53BD02B021_PAID_BAL (memtype=DATA).
+NOTE: Deleting WORK._RC53BD02B021_INC_BAL (memtype=DATA).
+NOTE: Deleting WORK._RC53BD02B021_LARGE (memtype=DATA).
+NOTE: Deleting WORK._RC53BD02B021_PAID_TRI (memtype=DATA).
+NOTE: Deleting WORK._RC53BD02B021_INC_TRI (memtype=DATA).
+NOTE: Deleting WORK._RC53BD02B021_PAID_LDF (memtype=DATA).
+NOTE: Deleting WORK._RC53BD02B021_INC_LDF (memtype=DATA).
 NOTE: PROCEDURE DATASETS used (Total process time):
-      real time           0.04 秒
-      cpu time            0.03 秒
-      
-
-ERROR: "_rc41DF7D51F7076C8B_paid_snapshot" contains more than 32 characters.
-NOTE: Enter RUN; to continue or QUIT; to end the procedure.
-
-NOTE: Statements not processed because of errors noted above.
-NOTE: The SAS System stopped processing this step because of errors.
-NOTE: PROCEDURE DATASETS used (Total process time):
-      real time           0.01 秒
+      real time           0.05 秒
       cpu time            0.01 秒
       
-761        
-19                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
 
-762        %LET _CLIENTTASKLABEL=;
-763        %LET _CLIENTPROCESSFLOWNAME=;
-764        %LET _CLIENTPROJECTPATH=;
-765        %LET _CLIENTPROJECTPATHHOST=;
-766        %LET _CLIENTPROJECTNAME=;
-767        %LET _SASPROGRAMFILE=;
-768        %LET _SASPROGRAMFILEHOST=;
-769        
-770        ;*';*";*/;quit;run;
-771        ODS _ALL_ CLOSE;
-772        
-773        
-774        QUIT; RUN;
-775        
+907        
+908        %LET _CLIENTTASKLABEL=;
+909        %LET _CLIENTPROCESSFLOWNAME=;
+910        %LET _CLIENTPROJECTPATH=;
+911        %LET _CLIENTPROJECTPATHHOST=;
+912        %LET _CLIENTPROJECTNAME=;
+23                                                            SAS 系統                        2026年12月18日 星期五 下午02時33分31秒
+
+913        %LET _SASPROGRAMFILE=;
+914        %LET _SASPROGRAMFILEHOST=;
+915        
+916        ;*';*";*/;quit;run;
+917        ODS _ALL_ CLOSE;
+918        
+919        
+920        QUIT; RUN;
+921        
