@@ -1,22 +1,19 @@
-/* Change to an Excel path accessible from the SAS server. */
+/* Set the Excel path without quotation marks. */
 %let excel = C:\Data\reserve.xlsx;
 
 options validvarname=any validmemname=extend;
 
+%put NOTE: Excel file exists = %sysfunc(fileexist(%superq(excel)));
+
 libname src xlsx "&excel" access=readonly;
 
-%macro test_import;
-    %if %sysfunc(libref(src)) ne 0 %then %return;
+proc contents data=src._all_ nods;
+run;
 
-    /* List worksheets before importing. */
-    proc datasets library=src memtype=data;
-    quit;
+proc copy in=src out=work;
+run;
 
-    /* Import each worksheet as a separate WORK data set. */
-    proc copy in=src out=work memtype=data;
-    run;
+proc contents data=work._all_ nods;
+run;
 
-    libname src clear;
-%mend;
-
-%test_import;
+libname src clear;
