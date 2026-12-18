@@ -1,35 +1,40 @@
 /* Settings: edit these values before running the program. */
 %let rt_input = WORK.IMPORT;
 %let rt_output = WORK.TRIANGLE_UPDATED;
+%let rt_ldf_output = WORK.LDF;
 %let rt_valuation_year = 2025;
 %let rt_snapshot = ;  /* Optional: imported balances at the target year-end. */
 
 /*
-Read the imported SAS EG triangle and write the rolled triangle to OUT.
-The input layout is based on
-loss-tri/data: Accident Year, 12 month, 24 month, ..., 132 month.
-Accident Year is character, with an earlier-years row such as <2016.
-For example, <2015 is indexed as AY 2014, so its 132 month is year-end 2024.
-
-Use SNAPSHOT only if new year-end balances are available. It must contain
-numeric accident_year and amount. Include all years below the new cutoff,
-or their combined balance as accident_year=0. An explicit zero is retained.
+Read the imported SAS EG triangle and write separate triangle and LDF tables.
+The source uses a character Accident Year (such as <2015) and 12-132 month
+columns. Ignore the old right-hand factors and compute them from the new triangle.
+Optional SNAPSHOT contains numeric accident_year and amount for the new year-end.
 */
-%macro update_case_triangle(triangle=, out=WORK.TRIANGLE_UPDATED, valuation_year=, snapshot=);
+%macro update_case_triangle(
+    triangle=,
+    out=WORK.TRIANGLE_UPDATED,
+    ldf_out=WORK.LDF,
+    valuation_year=,
+    snapshot=
+);
     %local first_year source_year input_ok old_varname column_renames year_heading month_labels;
-    %local source_name result_name snapshot_name;
+    %local source_name result_name ldf_name snapshot_name factor_columns;
 
     %if %length(%superq(triangle)) = 0 or %length(%superq(out)) = 0 or
-        %length(%superq(valuation_year)) = 0 %then %do;
-        %put ERROR: Set TRIANGLE, OUT and VALUATION_YEAR.;
+        %length(%superq(ldf_out)) = 0 or %length(%superq(valuation_year)) = 0 %then %do;
+        %put ERROR: Set TRIANGLE, OUT, LDF_OUT and VALUATION_YEAR.;
         %return;
     %end;
     %let source_name = %upcase(&triangle);
     %let result_name = %upcase(&out);
+    %let ldf_name = %upcase(&ldf_out);
     %if %index(&source_name,.) = 0 %then %let source_name = WORK.&source_name;
     %if %index(&result_name,.) = 0 %then %let result_name = WORK.&result_name;
-    %if &source_name = &result_name %then %do;
-        %put ERROR: The output table must be different from the input table.;
+    %if %index(&ldf_name,.) = 0 %then %let ldf_name = WORK.&ldf_name;
+    %if &source_name = &result_name or &source_name = &ldf_name or
+        &result_name = &ldf_name %then %do;
+        %put ERROR: The triangle input and the two output tables must be distinct.;
         %return;
     %end;
     %if not %sysfunc(exist(&triangle, DATA)) %then %do;
@@ -39,8 +44,8 @@ or their combined balance as accident_year=0. An explicit zero is retained.
     %if %length(%superq(snapshot)) %then %do;
         %let snapshot_name = %upcase(&snapshot);
         %if %index(&snapshot_name,.) = 0 %then %let snapshot_name = WORK.&snapshot_name;
-        %if &snapshot_name = &result_name %then %do;
-            %put ERROR: The output table must be different from the snapshot table.;
+        %if &snapshot_name = &result_name or &snapshot_name = &ldf_name %then %do;
+            %put ERROR: The snapshot table must be different from both output tables.;
             %return;
         %end;
         %if not %sysfunc(exist(&snapshot, DATA)) %then %do;
@@ -195,17 +200,9 @@ or their combined balance as accident_year=0. An explicit zero is retained.
                case when count(amount) = count(*) then sum(amount)
                     else . end as amount
         from work._rt_values
-        group by accident_year, eval_year, from_snapshot
-        order by accident_year, eval_year, from_snapshot;
+        group by accident_year, eval_year, from_snapshot;
     quit;
     %if &sqlrc ne 0 %then %goto finish;
-
-    data work._rt_balances;
-        set work._rt_totals;
-        by accident_year eval_year;
-        if last.eval_year;
-    run;
-    %if &syserr > 4 %then %goto finish;
 
     data work._rt_grid;
         do accident_year = 0, &first_year to &valuation_year;
@@ -222,10 +219,16 @@ or their combined balance as accident_year=0. An explicit zero is retained.
 
     proc sql;
         create table work._rt_long as
-        select g.accident_year, g.dev_month, b.amount
+        select g.accident_year, g.dev_month,
+               case when s.from_snapshot = 1 then s.amount
+                    else h.amount end as amount
         from work._rt_grid as g
-        left join work._rt_balances as b
-          on g.accident_year = b.accident_year and g.eval_year = b.eval_year
+        left join work._rt_totals as h
+          on g.accident_year = h.accident_year and g.eval_year = h.eval_year
+         and h.from_snapshot = 0
+        left join work._rt_totals as s
+          on g.accident_year = s.accident_year and g.eval_year = s.eval_year
+         and s.from_snapshot = 1
         order by g.accident_year, g.dev_month;
     quit;
     %if &sqlrc ne 0 %then %goto finish;
@@ -234,6 +237,78 @@ or their combined balance as accident_year=0. An explicit zero is retained.
         by accident_year;
         id dev_month;
         var amount;
+    run;
+    %if &syserr > 4 %then %goto finish;
+
+    /* Use the numeric rolled triangle directly to produce the LDF table. */
+    %let factor_columns = '12-24month'n '24-36month'n '36-48month'n
+                          '48-60month'n '60-72month'n '72-84month'n
+                          '84-96month'n '96-108month'n '108-120month'n;
+
+    data work._rt_ldf;
+        length 'Accident Year'n $32;
+        set work._rt_wide end=last_row;
+        array amounts[10] dev12 dev24 dev36 dev48 dev60
+                          dev72 dev84 dev96 dev108 dev120;
+        array factors[9] &factor_columns;
+        format &factor_columns 12.9;
+        keep 'Accident Year'n &factor_columns;
+
+        array pair_counts[9] _temporary_;
+        array factor_sums[9] _temporary_;
+        array smallest[9] _temporary_;
+        array largest[9] _temporary_;
+        array earlier_sums[9] _temporary_;
+        array later_sums[9] _temporary_;
+
+        if accident_year > 0 then do;
+            'Accident Year'n = put(accident_year, 4.);
+            call missing(of factors[*]);
+            do age = 1 to dim(factors);
+                earlier = amounts[age];
+                later = amounts[age + 1];
+                if n(earlier, later) = 2 and earlier ne 0 then do;
+                    factors[age] = later / earlier;
+                    pair_counts[age] = sum(pair_counts[age], 1);
+                    factor_sums[age] = sum(factor_sums[age], factors[age]);
+                    smallest[age] = min(smallest[age], factors[age]);
+                    largest[age] = max(largest[age], factors[age]);
+                    earlier_sums[age] = sum(earlier_sums[age], earlier);
+                    later_sums[age] = sum(later_sums[age], later);
+                end;
+            end;
+            if n(of factors[*]) > 0 then output;
+        end;
+
+        if last_row then do;
+            do summary = 1 to 4;
+                select (summary);
+                    when (1) 'Accident Year'n = '平均';
+                    when (2) 'Accident Year'n = '扣最大最小';
+                    when (3) 'Accident Year'n = '加權平均';
+                    when (4) 'Accident Year'n = '選定';
+                end;
+
+                do age = 1 to dim(factors);
+                    factors[age] = .;
+                    if pair_counts[age] > 0 then do;
+                        select (summary);
+                            when (1, 4) factors[age] = factor_sums[age] / pair_counts[age];
+                            when (2) do;
+                                if pair_counts[age] >= 3 then
+                                    factors[age] = (factor_sums[age] - smallest[age] - largest[age])
+                                                 / (pair_counts[age] - 2);
+                            end;
+                            when (3) do;
+                                if earlier_sums[age] ne 0 then
+                                    factors[age] = later_sums[age] / earlier_sums[age];
+                            end;
+                        end;
+                    end;
+                end;
+                output;
+            end;
+        end;
     run;
     %if &syserr > 4 %then %goto finish;
 
@@ -249,6 +324,12 @@ or their combined balance as accident_year=0. An explicit zero is retained.
         %end;
     run;
 
+    %if &syserr > 4 %then %goto finish;
+
+    data &ldf_out;
+        set work._rt_ldf;
+    run;
+
 %finish:
     options &old_varname;
 %mend;
@@ -256,6 +337,7 @@ or their combined balance as accident_year=0. An explicit zero is retained.
 %update_case_triangle(
     triangle=&rt_input,
     out=&rt_output,
+    ldf_out=&rt_ldf_output,
     valuation_year=&rt_valuation_year,
     snapshot=&rt_snapshot
 );
