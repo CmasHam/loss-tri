@@ -1,7 +1,9 @@
 /* Settings: edit these values before running the program. */
 %let rt_input = WORK.IMPORT;
-%let rt_output = WORK.TRIANGLE_UPDATED;
-%let rt_ldf_output = WORK.LDF;
+%let rt_paid_tri = WORK.PAID_TRI;
+%let rt_inc_tri = WORK.INC_TRI;
+%let rt_paid_ldf = WORK.PAID_LDF;
+%let rt_inc_ldf = WORK.INC_LDF;
 %let rt_valuation_year = ;  /* Blank uses the latest accident year + 1. */
 %let rt_ay_count = 10;      /* Detailed accident years, excluding the earlier-years row. */
 %let rt_snapshot = ;      /* Optional amount snapshot for a single triangle. */
@@ -433,45 +435,53 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
 
 /* Split adjacent paid, incurred and cumulative sections by their AY headers. */
 %macro run_reserve(
-    triangle=, out=, ldf_out=, valuation_year=, ay_count=, snapshot=,
-    paid_snapshot=, incurred_snapshot=, cumulative_year=, ldf_max_month=, selected=
+    triangle=, paid_out=, incurred_out=, paid_ldf_out=, incurred_ldf_out=,
+    valuation_year=, ay_count=, snapshot=, paid_snapshot=, incurred_snapshot=,
+    cumulative_year=, ldf_max_month=, selected=
 );
-    %local stage old_varname input_name output_name ldf_name
+    %local stage old_varname names_ok
            paid_count incurred_count paid_keep incurred_keep paid_renames incurred_renames
            source_year target_year paid_ay incurred_ay cumulative_ay prior_paid current_paid
-           cumulative_incurred paid_source incurred_source snapshot_index snapshot_name;
+           cumulative_incurred paid_source incurred_source;
 
-    %if %length(%superq(triangle)) = 0 or %length(%superq(out)) = 0 or
-        %length(%superq(ldf_out)) = 0 %then %do;
-        %put ERROR: Set the input triangle and both output tables.;
-        %return;
-    %end;
-    %let input_name = %upcase(&triangle);
-    %let output_name = %upcase(&out);
-    %let ldf_name = %upcase(&ldf_out);
-    %if %index(&input_name,.) = 0 %then %let input_name = WORK.&input_name;
-    %if %index(&output_name,.) = 0 %then %let output_name = WORK.&output_name;
-    %if %index(&ldf_name,.) = 0 %then %let ldf_name = WORK.&ldf_name;
-    %if &input_name = &output_name or &input_name = &ldf_name or
-        &output_name = &ldf_name %then %do;
-        %put ERROR: The imported table and the two output tables must be distinct.;
-        %return;
-    %end;
+    %let names_ok = 0;
+    data _null_;
+        length table_name $128;
+        array settings[8] $32 _temporary_
+            ('triangle' 'snapshot' 'paid_snapshot' 'incurred_snapshot'
+             'paid_out' 'incurred_out' 'paid_ldf_out' 'incurred_ldf_out');
+        array tables[8] $128 _temporary_;
+
+        do slot = 1 to dim(settings);
+            table_name = upcase(strip(symget(settings[slot])));
+            if missing(table_name) then do;
+                if slot = 1 or slot > 4 then do;
+                    put 'ERROR: Set the input triangle and all four output tables.';
+                    stop;
+                end;
+            end;
+            else do;
+                if index(table_name,'.') = 0 then table_name = cats('WORK.',table_name);
+                if slot > 4 then do;
+                    do prior = 1 to slot - 1;
+                        if table_name = tables[prior] then do;
+                            put 'ERROR: Each output needs a distinct name, different from the inputs. '
+                                table_name=;
+                            stop;
+                        end;
+                    end;
+                end;
+                tables[slot] = table_name;
+            end;
+        end;
+
+        call symputx('names_ok',1,'L');
+        stop;
+    run;
+    %if &syserr > 4 or &names_ok = 0 %then %return;
     %if not %sysfunc(exist(&triangle,DATA)) %then %do;
         %put ERROR: The imported table &triangle was not found.;
         %return;
-    %end;
-
-    %do snapshot_index = 1 %to 2;
-        %if &snapshot_index = 1 %then %let snapshot_name = %upcase(&paid_snapshot);
-        %else %let snapshot_name = %upcase(&incurred_snapshot);
-        %if %length(%superq(snapshot_name)) %then %do;
-            %if %index(&snapshot_name,.) = 0 %then %let snapshot_name = WORK.&snapshot_name;
-            %if &snapshot_name = &output_name or &snapshot_name = &ldf_name %then %do;
-                %put ERROR: A snapshot input must be different from both output tables.;
-                %return;
-            %end;
-        %end;
     %end;
 
     %let old_varname = %sysfunc(getoption(validvarname,keyword));
@@ -563,7 +573,7 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     /* A legacy single triangle still uses the original input and outputs. */
     %if &incurred_count = 0 %then %do;
         %update_case_triangle(
-            triangle=&triangle, out=&out, ldf_out=&ldf_out, valuation_year=&valuation_year,
+            triangle=&triangle, out=&paid_out, ldf_out=&paid_ldf_out, valuation_year=&valuation_year,
             ay_count=&ay_count, snapshot=&snapshot, ldf_max_month=&ldf_max_month, selected=&selected
         );
         %goto done;
@@ -694,19 +704,23 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
         not %sysfunc(exist(work.&stage._paid_ldf,DATA)) or
         not %sysfunc(exist(work.&stage._inc_ldf,DATA)) %then %goto done;
 
-    data &out;
-        length loss_type $8;
-        set work.&stage._paid_tri(in=paid) work.&stage._inc_tri;
-        if paid then loss_type = 'PAID';
-        else loss_type = 'INCURRED';
+    data &paid_out;
+        set work.&stage._paid_tri;
     run;
     %if &syserr > 4 %then %goto done;
 
-    data &ldf_out;
-        length loss_type $8;
-        set work.&stage._paid_ldf(in=paid) work.&stage._inc_ldf;
-        if paid then loss_type = 'PAID';
-        else loss_type = 'INCURRED';
+    data &incurred_out;
+        set work.&stage._inc_tri;
+    run;
+    %if &syserr > 4 %then %goto done;
+
+    data &paid_ldf_out;
+        set work.&stage._paid_ldf;
+    run;
+    %if &syserr > 4 %then %goto done;
+
+    data &incurred_ldf_out;
+        set work.&stage._inc_ldf;
     run;
 
 %done:
@@ -720,8 +734,10 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
 
 %run_reserve(
     triangle=&rt_input,
-    out=&rt_output,
-    ldf_out=&rt_ldf_output,
+    paid_out=&rt_paid_tri,
+    incurred_out=&rt_inc_tri,
+    paid_ldf_out=&rt_paid_ldf,
+    incurred_ldf_out=&rt_inc_ldf,
     valuation_year=&rt_valuation_year,
     ay_count=&rt_ay_count,
     snapshot=&rt_snapshot,
