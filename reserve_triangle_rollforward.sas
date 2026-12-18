@@ -475,7 +475,8 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     %end;
 
     %let old_varname = %sysfunc(getoption(validvarname,keyword));
-    %let stage = _rc%sysfunc(datetime(),hex16.);
+    /* Leave room for snapshot and triangle suffixes within SAS's 32-byte limit. */
+    %let stage = _rc%substr(%sysfunc(datetime(),hex16.),7,10);
     options validvarname=any;
 
     data work.&stage._layout;
