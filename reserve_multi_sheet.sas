@@ -500,7 +500,7 @@ proc sql;
  where upcase(cell) in ('NET CLAIMS PAID','NET CLAIMS INCURRED','累積自留已發生賠款','自留已付','自留未付');
  create table work._ms_hdr as
  select h.kind,h.row as title_row,h.col as start_col,c.col,
- input(scan(c.cell,1,' '),?? best32.) as dev
+ input(scan(c.cell,1,' '),best32.) as dev
  from work._ms_heads h inner join work._ms_cells c
  on c.row=h.row+1 and c.col>h.col
  where h.kind in ('NET CLAIMS PAID','NET CLAIMS INCURRED','自留已付','自留未付')
@@ -510,7 +510,7 @@ proc sql;
  and c.col-h.col=calculated dev/12;
  create table work._ms_long as
  select h.kind,h.dev,a.cell as ay length=256,
- input(compress(b.cell,','),?? best32.) as amount
+ input(compress(b.cell,','),best32.) as amount
  from work._ms_hdr h inner join work._ms_cells a
  on a.col=h.start_col and a.row>h.title_row+1
  left join work._ms_cells b on b.row=a.row and b.col=h.col
@@ -519,9 +519,9 @@ proc sql;
  and not exists(select * from work._ms_heads z where z.col=h.start_col and z.row>h.title_row and z.row<=a.row);
  create table work._ms_bal as
  select a.cell as ay length=32, 
- input(compress(p.cell,','),?? best32.) as prior,
- input(compress(q.cell,','),?? best32.) as current,
- input(compress(t.cell,','),?? best32.) as incurred
+ input(compress(p.cell,','),best32.) as prior,
+ input(compress(q.cell,','),best32.) as current,
+ input(compress(t.cell,','),best32.) as incurred
  from work._ms_heads h inner join work._ms_cells a
  on a.col=h.col and a.row>h.row+1
  left join work._ms_cells p on p.row=a.row and p.col=h.col+1
@@ -538,8 +538,8 @@ proc sql noprint outobs=1;
  order by h.row;
 quit;
 proc sql noprint;
- select max(input(ay,?? best32.)),count(distinct case when substr(ay,1,1) ne '<' then ay end)
- into :sy trimmed,:ages trimmed from work._ms_long where kind='NET CLAIMS PAID';
+ select max(input(ay,best32.)),count(distinct ay)
+ into :sy trimmed,:ages trimmed from work._ms_long where kind='NET CLAIMS PAID' and substr(ay,1,1) ne '<';
 quit;
 %if %length(&cy)=0 or %length(&sy)=0 or &sy=. %then %do;
  %put ERROR: Missing triangle or cumulative year in &&sheet&i;
