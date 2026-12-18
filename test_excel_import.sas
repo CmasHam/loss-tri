@@ -3,17 +3,15 @@
 
 options validvarname=any validmemname=extend;
 
-%put NOTE: Excel file exists = %sysfunc(fileexist(%superq(excel)));
-
-libname src xlsx "&excel" access=readonly;
-
-proc contents data=src._all_ nods;
+proc import datafile="&excel"
+    out=work.test
+    dbms=xlsx replace;
+    sheet="2";
+    getnames=yes;
 run;
 
-proc copy in=src out=work;
+proc contents data=work.test;
 run;
 
-proc contents data=work._all_ nods;
+proc print data=work.test(obs=5);
 run;
-
-libname src clear;
