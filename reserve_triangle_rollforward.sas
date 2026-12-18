@@ -19,7 +19,7 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     snapshot=
 );
     %local first_year source_year input_ok old_varname column_renames year_heading month_labels;
-    %local source_name result_name ldf_name snapshot_name factor_columns;
+    %local source_name result_name ldf_name snapshot_name factor_columns stage;
 
     %if %length(%superq(triangle)) = 0 or %length(%superq(out)) = 0 or
         %length(%superq(ldf_out)) = 0 or %length(%superq(valuation_year)) = 0 %then %do;
@@ -58,8 +58,9 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     options validvarname=any;
     %let first_year = %eval(&valuation_year - 9);
     %let input_ok = 0;
+    %let stage = _rt%sysfunc(datetime(),hex16.);
 
-    data work._rt_history;
+    data work.&stage._history;
         length column_names column_labels $2048 target_name year_value $32 source_heading $256;
         array headings[2] $256 heading_name heading_label;
         array input_columns[0:11] _temporary_;
@@ -176,8 +177,8 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     run;
     %if &syserr > 4 or &input_ok = 0 %then %goto finish;
 
-    data work._rt_values;
-        set work._rt_history(in=historical)
+    data work.&stage._values;
+        set work.&stage._history(in=historical)
         %if %length(%superq(snapshot)) %then %do;
             &snapshot(keep=accident_year amount)
         %end;
@@ -195,16 +196,16 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     %if &syserr > 4 %then %goto finish;
 
     proc sql;
-        create table work._rt_totals as
+        create table work.&stage._totals as
         select accident_year, eval_year, from_snapshot,
                case when count(amount) = count(*) then sum(amount)
                     else . end as amount
-        from work._rt_values
+        from work.&stage._values
         group by accident_year, eval_year, from_snapshot;
     quit;
     %if &sqlrc ne 0 %then %goto finish;
 
-    data work._rt_grid;
+    data work.&stage._grid;
         do accident_year = 0, &first_year to &valuation_year;
             anchor_year = accident_year;
             if accident_year = 0 then anchor_year = &first_year - 1;
@@ -218,22 +219,22 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     %if &syserr > 4 %then %goto finish;
 
     proc sql;
-        create table work._rt_long as
+        create table work.&stage._long as
         select g.accident_year, g.dev_month,
                case when s.from_snapshot = 1 then s.amount
                     else h.amount end as amount
-        from work._rt_grid as g
-        left join work._rt_totals as h
+        from work.&stage._grid as g
+        left join work.&stage._totals as h
           on g.accident_year = h.accident_year and g.eval_year = h.eval_year
          and h.from_snapshot = 0
-        left join work._rt_totals as s
+        left join work.&stage._totals as s
           on g.accident_year = s.accident_year and g.eval_year = s.eval_year
          and s.from_snapshot = 1
         order by g.accident_year, g.dev_month;
     quit;
     %if &sqlrc ne 0 %then %goto finish;
 
-    proc transpose data=work._rt_long out=work._rt_wide(drop=_name_) prefix=dev;
+    proc transpose data=work.&stage._long out=work.&stage._wide(drop=_name_) prefix=dev;
         by accident_year;
         id dev_month;
         var amount;
@@ -245,9 +246,9 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
                           '48-60month'n '60-72month'n '72-84month'n
                           '84-96month'n '96-108month'n '108-120month'n;
 
-    data work._rt_ldf;
+    data work.&stage._ldf;
         length 'Accident Year'n $32;
-        set work._rt_wide end=last_row;
+        set work.&stage._wide end=last_row;
         array amounts[10] dev12 dev24 dev36 dev48 dev60
                           dev72 dev84 dev96 dev108 dev120;
         array factors[9] &factor_columns;
@@ -314,7 +315,7 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
 
     data &out;
         length year_label $32;
-        set work._rt_wide(rename=(accident_year=_row_key));
+        set work.&stage._wide(rename=(accident_year=_row_key));
         if _row_key = 0 then year_label = cats('<', &first_year);
         else year_label = put(_row_key, 4.);
         label year_label=&year_heading &month_labels;
@@ -327,10 +328,16 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     %if &syserr > 4 %then %goto finish;
 
     data &ldf_out;
-        set work._rt_ldf;
+        set work.&stage._ldf;
     run;
 
 %finish:
+    /* Remove only the work tables created by this run. */
+    proc datasets library=work nolist nowarn;
+        delete &stage._history &stage._values &stage._totals &stage._grid
+               &stage._long &stage._wide &stage._ldf / memtype=data;
+    quit;
+
     options &old_varname;
 %mend;
 
