@@ -4,7 +4,7 @@
 %let rt_inc_tri = WORK.INC_TRI;
 %let rt_paid_ldf = WORK.PAID_LDF;
 %let rt_inc_ldf = WORK.INC_LDF;
-%let rt_valuation_year = ;  /* Blank uses the cumulative claims year when available. */
+%let rt_valuation_year = ;  /* Blank advances the triangle one year, or later if the cumulative data is newer. */
 %let rt_ay_count = 10;      /* Detailed accident years, excluding the earlier-years row. */
 %let rt_snapshot = ;      /* Optional amount snapshot for a single triangle. */
 %let rt_paid_snapshot = ; /* Optional override for the paid target-year diagonal. */
@@ -652,8 +652,9 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
 
     %let target_year = &valuation_year;
     %if %length(%superq(target_year)) = 0 %then %do;
-        %if &has_cumulative %then %let target_year = %sysfunc(max(&source_year,&cumulative_year));
-        %else %let target_year = %eval(&source_year + 1);
+        %let target_year = %eval(&source_year + 1);
+        %if &has_cumulative %then
+            %let target_year = %sysfunc(max(&target_year,&cumulative_year));
     %end;
     %else %if %sysfunc(notdigit(%superq(target_year))) %then %do;
         %put ERROR: RT_VALUATION_YEAR must be a year.;
