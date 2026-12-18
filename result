@@ -1,0 +1,93 @@
+1                                                             SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+1          ;*';*";*/;quit;run;
+2          OPTIONS PAGENO=MIN;
+3          %LET _CLIENTTASKLABEL='程式 1';
+4          %LET _CLIENTPROCESSFLOWNAME='處理流程';
+5          %LET _CLIENTPROJECTPATH='C:\Users\115059\Desktop\賠款準備金\SAS測試\賠款準備金測試.egp';
+6          %LET _CLIENTPROJECTPATHHOST='AC021';
+7          %LET _CLIENTPROJECTNAME='賠款準備金測試.egp';
+8          %LET _SASPROGRAMFILE='';
+9          %LET _SASPROGRAMFILEHOST='';
+10         
+11         ODS _ALL_ CLOSE;
+12         OPTIONS DEV=SVG;
+13         GOPTIONS XPIXELS=0 YPIXELS=0;
+14         %macro HTML5AccessibleGraphSupported;
+15             %if %_SAS_VERCOMP_FV(9,4,4, 0,0,0) >= 0 %then ACCESSIBLE_GRAPH;
+16         %mend;
+17         FILENAME EGHTML TEMP;
+18         ODS HTML5(ID=EGHTML) FILE=EGHTML
+19             OPTIONS(BITMAP_MODE='INLINE')
+20             %HTML5AccessibleGraphSupported
+21             ENCODING='utf-8'
+22             STYLE=SasDocPrinter
+23             NOGTITLE
+24             NOGFOOTNOTE
+25             GPATH=&sasworklocation
+26         ;
+NOTE: Writing HTML5(EGHTML) Body file: EGHTML
+27         
+28         
+29         
+30         /* Set the Excel path without quotation marks. */
+31         %let excel = C:\Users\115059\Desktop\賠款準備金\SAS測試\多險種測試.xlsx;
+32         
+33         options validvarname=any validmemname=extend;
+34         
+35         %put NOTE: Excel file exists = %sysfunc(fileexist(%superq(excel)));
+NOTE: Excel file exists = 1
+36         
+37         libname src xlsx "&excel" access=readonly;
+NOTE: Libref SRC was successfully assigned as follows: 
+      Engine:        XLSX 
+      Physical Name: C:\Users\115059\Desktop\賠款準備金\SAS測試\多險種測試.xlsx
+38         
+39         proc contents data=src._all_ nods;
+40         run;
+
+WARNING: No matching members in directory.
+NOTE: PROCEDURE CONTENTS used (Total process time):
+      real time           0.02 秒
+      cpu time            0.01 秒
+      
+
+41         
+42         proc copy in=src out=work;
+43         run;
+
+WARNING: Input library SRC is empty.
+NOTE: PROCEDURE COPY used (Total process time):
+2                                                             SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+      real time           0.01 秒
+      cpu time            0.00 秒
+      
+
+44         
+45         proc contents data=work._all_ nods;
+46         run;
+
+NOTE: PROCEDURE CONTENTS used (Total process time):
+      real time           0.02 秒
+      cpu time            0.01 秒
+      
+
+47         
+48         libname src clear;
+NOTE: Libref SRC has been deassigned.
+49         
+50         %LET _CLIENTTASKLABEL=;
+51         %LET _CLIENTPROCESSFLOWNAME=;
+52         %LET _CLIENTPROJECTPATH=;
+53         %LET _CLIENTPROJECTPATHHOST=;
+54         %LET _CLIENTPROJECTNAME=;
+55         %LET _SASPROGRAMFILE=;
+56         %LET _SASPROGRAMFILEHOST=;
+57         
+58         ;*';*";*/;quit;run;
+59         ODS _ALL_ CLOSE;
+60         
+61         
+62         QUIT; RUN;
+63         
