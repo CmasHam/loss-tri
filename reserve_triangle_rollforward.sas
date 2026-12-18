@@ -1,5 +1,6 @@
 /* Settings: edit these values before running the program. */
 %let rt_input = WORK.IMPORT;
+%let rt_large = WORK.LARGE; /* Import the separate large-claim sheet (data format). Blank disables adjustment. */
 %let rt_paid_tri = WORK.PAID_TRI;
 %let rt_inc_tri = WORK.INC_TRI;
 %let rt_paid_ldf = WORK.PAID_LDF;
@@ -28,7 +29,8 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     snapshot=,
     cumulative=,
     ldf_max_month=,
-    selected=MEAN
+    selected=MEAN,
+    large=, large_kind=PAID
 );
     %local first_year source_year old_varname column_renames year_heading month_labels stage;
     %local year_column year_type age_count age_months age_columns age_types;
@@ -348,10 +350,45 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     run;
     %if &syserr > 4 %then %goto finish;
 
-    /* Use the numeric rolled triangle directly to produce the LDF table. */
+    /* Adjust only the private LDF basis, never the published triangle. */
+    %if %length(%superq(large)) %then %do;
+        proc sql;
+            create table work.&stage._basis as
+            select t.accident_year, t.dev_month,
+                   case when missing(t.amount) then .
+                        else t.amount - coalesce(sum(
+                        %if &large_kind = PAID %then %do;
+                            l.paid
+                        %end;
+                        %else %do;
+                            l.incurred
+                        %end;
+                        ),0) end as amount
+            from work.&stage._long t
+            left join &large l
+              on t.accident_year=l.accident_year
+             and t.dev_month=l.dev_month
+            group by t.accident_year,t.dev_month,t.amount
+            order by t.accident_year,t.dev_month;
+        quit;
+        %if &sqlrc ne 0 %then %goto finish;
+        proc transpose data=work.&stage._basis out=work.&stage._ldfwide(drop=_name_) prefix=dev;
+            by accident_year;
+            id dev_month;
+            var amount;
+        run;
+    %end;
+    %else %do;
+        data work.&stage._ldfwide;
+            set work.&stage._wide;
+        run;
+    %end;
+    %if &syserr > 4 %then %goto finish;
+
+    /* Use the adjusted numeric triangle only for LDF calculations. */
     data work.&stage._ldf;
         length 'Accident Year'n $32;
-        set work.&stage._wide end=last_row;
+        set work.&stage._ldfwide end=last_row;
         array earlier_amounts[&pair_count] &earlier_columns;
         array later_amounts[&pair_count] &later_columns;
         array factors[&pair_count] &factor_columns;
@@ -441,7 +478,7 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     /* Remove only the work tables created by this run. */
     proc datasets library=work nolist nowarn;
         delete &stage._columns &stage._history &stage._values &stage._totals &stage._grid
-               &stage._long &stage._wide &stage._ldf / memtype=data;
+               &stage._long &stage._wide &stage._basis &stage._ldfwide &stage._ldf / memtype=data;
     quit;
 
     options &old_varname;
@@ -451,12 +488,12 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
 %macro run_reserve(
     triangle=, paid_out=, incurred_out=, paid_ldf_out=, incurred_ldf_out=,
     valuation_year=, ay_count=, snapshot=, paid_snapshot=, incurred_snapshot=,
-    cumulative_year=, ldf_max_month=, selected=
+    cumulative_year=, ldf_max_month=, selected=, large=
 );
     %local stage old_varname names_ok
            paid_count incurred_count paid_keep incurred_keep paid_renames incurred_renames
            source_year target_year paid_ay incurred_ay cumulative_ay prior_paid current_paid
-           cumulative_incurred paid_cumulative incurred_cumulative has_cumulative;
+           cumulative_incurred paid_cumulative incurred_cumulative has_cumulative large_long;
 
     %let names_ok = 0;
     data _null_;
@@ -502,6 +539,66 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     /* Leave room for snapshot and triangle suffixes within SAS's 32-byte limit. */
     %let stage = _rc%substr(%sysfunc(datetime(),hex16.),7,10);
     options validvarname=any;
+
+    /* Large claims: two adjacent equal-width blocks, claim label then annual ages.
+       Paid is incremental; outstanding is a closing balance.
+       Blank later cells carry the last known balance and imply no further payment. */
+    %if %length(%superq(large)) %then %do;
+        %if not %sysfunc(exist(&large,DATA)) %then %do;
+            %put ERROR: Import the large-claim sheet as &large or clear RT_LARGE.;
+            %goto done;
+        %end;
+        data work.&stage._large;
+            length claim other $256 raw $64;
+            dsid=open("&large","I");
+            if dsid<=0 then stop;
+            nv=attrn(dsid,'NVARS');
+            half=nv/2;
+            if mod(nv,2) ne 0 or half<2 then do;
+                put 'ERROR: Large claims require two equal-width blocks.';
+                rc=close(dsid);
+                abort cancel;
+            end;
+            do while(fetch(dsid)=0);
+                claim=strip(getvarc(dsid,1));
+                if missing(claim) then continue;
+                other=strip(getvarc(dsid,half+1));
+                if claim ne other then do;
+                    put 'ERROR: Large paid and outstanding claim labels differ.' claim= other=;
+                    abort cancel;
+                end;
+                pos=prxmatch('/[12][0-9]{3}\s*AY/i',claim);
+                if pos=0 then do;
+                    put 'ERROR: Missing accident year in large claim label.' claim=;
+                    abort cancel;
+                end;
+                accident_year=input(substr(claim,pos,4),4.);
+                paid=0; outstanding=0;
+                do slot=2 to half;
+                    dev_month=12*(slot-1);
+                    col=slot;
+                    if vartype(dsid,col)='N' then delta=getvarn(dsid,col);
+                    else delta=input(compress(getvarc(dsid,col),','),?? best32.);
+                    col=half+slot;
+                    if vartype(dsid,col)='N' then balance=getvarn(dsid,col);
+                    else balance=input(compress(getvarc(dsid,col),','),?? best32.);
+                    paid=sum(paid,delta);
+                    if not missing(balance) then outstanding=balance;
+                    incurred=paid+outstanding;
+                    output;
+                end;
+                /* Carry final known balances through all possible detailed AY ages. */
+                do dev_month=12*half to max(12*&ay_count,12*half) by 12;
+                    output;
+                end;
+            end;
+            rc=close(dsid);
+            keep accident_year dev_month paid incurred;
+            stop;
+        run;
+        %if &syserr > 4 %then %goto done;
+        %let large_long=work.&stage._large;
+    %end;
 
     data work.&stage._layout;
         length source_name $32 source_label heading $256 target_name $32;
@@ -588,7 +685,7 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     %if &incurred_count = 0 %then %do;
         %update_case_triangle(
             triangle=&triangle, out=&paid_out, ldf_out=&paid_ldf_out, valuation_year=&valuation_year,
-            ay_count=&ay_count, snapshot=&snapshot, ldf_max_month=&ldf_max_month, selected=&selected
+            ay_count=&ay_count, snapshot=&snapshot, ldf_max_month=&ldf_max_month, selected=&selected, large=&large_long, large_kind=PAID
         );
         %goto done;
     %end;
@@ -723,12 +820,12 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     %update_case_triangle(
         triangle=work.&stage._paid, out=work.&stage._paid_tri, ldf_out=work.&stage._paid_ldf,
         valuation_year=&target_year, ay_count=&ay_count, snapshot=&paid_snapshot,
-        cumulative=&paid_cumulative, ldf_max_month=&ldf_max_month, selected=&selected
+        cumulative=&paid_cumulative, ldf_max_month=&ldf_max_month, selected=&selected, large=&large_long, large_kind=PAID
     );
     %update_case_triangle(
         triangle=work.&stage._incurred, out=work.&stage._inc_tri, ldf_out=work.&stage._inc_ldf,
         valuation_year=&target_year, ay_count=&ay_count, snapshot=&incurred_snapshot,
-        cumulative=&incurred_cumulative, ldf_max_month=&ldf_max_month, selected=&selected
+        cumulative=&incurred_cumulative, ldf_max_month=&ldf_max_month, selected=&selected, large=&large_long, large_kind=INCURRED
     );
     %if not %sysfunc(exist(work.&stage._paid_tri,DATA)) or
         not %sysfunc(exist(work.&stage._inc_tri,DATA)) or
@@ -757,7 +854,7 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
 %done:
     proc datasets library=work nolist nowarn;
         delete &stage._layout &stage._paid &stage._incurred &stage._paid_bal
-               &stage._inc_bal &stage._paid_tri &stage._inc_tri
+               &stage._inc_bal &stage._large &stage._paid_tri &stage._inc_tri
                &stage._paid_ldf &stage._inc_ldf / memtype=data;
     quit;
     options &old_varname;
@@ -776,5 +873,6 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     incurred_snapshot=&rt_incurred_snapshot,
     cumulative_year=&rt_cumulative_year,
     ldf_max_month=&rt_ldf_max_month,
-    selected=&rt_selected
+    selected=&rt_selected,
+    large=&rt_large
 );
