@@ -30,64 +30,69 @@ NOTE: Writing HTML5(EGHTML) Body file: EGHTML
 27         
 28         
 29         
-30         /* Set the Excel path without quotation marks. */
-31         %let excel = C:\Users\115059\Desktop\賠款準備金\SAS測試\多險種測試.xlsx;
-32         
-33         options validvarname=any validmemname=extend;
-34         
-35         %put NOTE: Excel file exists = %sysfunc(fileexist(%superq(excel)));
-NOTE: Excel file exists = 1
-36         
-37         libname src xlsx "&excel" access=readonly;
-NOTE: Libref SRC was successfully assigned as follows: 
-      Engine:        XLSX 
-      Physical Name: C:\Users\115059\Desktop\賠款準備金\SAS測試\多險種測試.xlsx
-38         
-39         proc contents data=src._all_ nods;
-40         run;
+30         
+31         /* Set the Excel path without quotation marks. */
+32         %let excel = C:\Users\115059\Desktop\賠款準備金\SAS測試\多險種測試.xlsx;
+33         
+34         options validvarname=any validmemname=extend;
+35         
 
-WARNING: No matching members in directory.
-NOTE: PROCEDURE CONTENTS used (Total process time):
-      real time           0.02 秒
+
+36         proc import datafile="&excel"
+37             out=work.test
+38             dbms=xlsx replace;
+39             sheet="2";
+40             getnames=yes;
+41         run;
+
+ERROR: Error opening XLSX file -> C:\Users\115059\Desktop\賠款準備金\SAS測試\多險種測試.xlsx . It is already in use.   Error 
+code=80001019
+Requested Input File Is Invalid
+ERROR: 匯入失敗。請參閱 SAS 日誌的詳細資料。
+NOTE: The SAS System stopped processing this step because of errors.
+NOTE: PROCEDURE IMPORT used (Total process time):
+      real time           0.00 秒
       cpu time            0.01 秒
       
+42         
 
-41         
-42         proc copy in=src out=work;
-43         run;
 
-WARNING: Input library SRC is empty.
-NOTE: PROCEDURE COPY used (Total process time):
+43         proc contents data=work.test;
 2                                                             SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
 
-      real time           0.01 秒
+ERROR: File WORK.TEST.DATA does not exist.
+44         run;
+
+NOTE: Statements not processed because of errors noted above.
+NOTE: PROCEDURE CONTENTS used (Total process time):
+      real time           0.00 秒
       cpu time            0.00 秒
       
+NOTE: The SAS System stopped processing this step because of errors.
+45         
 
-44         
-45         proc contents data=work._all_ nods;
-46         run;
 
-NOTE: PROCEDURE CONTENTS used (Total process time):
-      real time           0.02 秒
-      cpu time            0.01 秒
+46         proc print data=work.test(obs=5);
+ERROR: File WORK.TEST.DATA does not exist.
+47         run;
+
+NOTE: The SAS System stopped processing this step because of errors.
+NOTE: PROCEDURE PRINT used (Total process time):
+      real time           0.00 秒
+      cpu time            0.00 秒
       
-
-47         
-48         libname src clear;
-NOTE: Libref SRC has been deassigned.
-49         
-50         %LET _CLIENTTASKLABEL=;
-51         %LET _CLIENTPROCESSFLOWNAME=;
-52         %LET _CLIENTPROJECTPATH=;
-53         %LET _CLIENTPROJECTPATHHOST=;
-54         %LET _CLIENTPROJECTNAME=;
-55         %LET _SASPROGRAMFILE=;
-56         %LET _SASPROGRAMFILEHOST=;
-57         
-58         ;*';*";*/;quit;run;
-59         ODS _ALL_ CLOSE;
+48         
+49         %LET _CLIENTTASKLABEL=;
+50         %LET _CLIENTPROCESSFLOWNAME=;
+51         %LET _CLIENTPROJECTPATH=;
+52         %LET _CLIENTPROJECTPATHHOST=;
+53         %LET _CLIENTPROJECTNAME=;
+54         %LET _SASPROGRAMFILE=;
+55         %LET _SASPROGRAMFILEHOST=;
+56         
+57         ;*';*";*/;quit;run;
+58         ODS _ALL_ CLOSE;
+59         
 60         
-61         
-62         QUIT; RUN;
-63         
+61         QUIT; RUN;
+62         
