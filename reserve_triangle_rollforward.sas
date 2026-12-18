@@ -4,7 +4,10 @@
 %let rt_ldf_output = WORK.LDF;
 %let rt_valuation_year = ;  /* Blank uses the latest accident year + 1. */
 %let rt_ay_count = 10;      /* Detailed accident years, excluding the earlier-years row. */
-%let rt_snapshot = ;      /* Optional: imported balances at the target year-end. */
+%let rt_snapshot = ;      /* Optional amount snapshot for a single triangle. */
+%let rt_paid_snapshot = ; /* Optional override for the paid target-year diagonal. */
+%let rt_incurred_snapshot = ; /* Optional override for the incurred target-year diagonal. */
+%let rt_cumulative_year = ;   /* Override if the third block's year is absent from its header. */
 %let rt_ldf_max_month = ;  /* Blank uses the end of the detailed AY window. */
 %let rt_selected = MEAN;   /* MEAN, TRIMMED or WEIGHTED. */
 
@@ -120,8 +123,8 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
             dev_month = .;
 
             do heading = 1 to dim(headings) while (missing(dev_month));
-                if compress(headings[heading], , 'kad') in ('ACCIDENTYEAR', 'AY') then
-                    dev_month = 0;
+                if prxmatch('/^(ACCIDENTYEAR|AY)((PAID|INCURRED)(LOSS)?)?[0-9]*$/',
+                            compress(headings[heading], , 'kad')) then dev_month = 0;
                 else if prxmatch('/^(X|DEV)?[_ ]*[0-9]+[_ ]*(MONTHS?)?$/',
                                  strip(headings[heading])) then do;
                     months = input(compress(headings[heading], , 'kd'), ?? best32.);
@@ -428,13 +431,302 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     options &old_varname;
 %mend;
 
-%update_case_triangle(
+/* Split adjacent paid, incurred and cumulative sections by their AY headers. */
+%macro run_reserve(
+    triangle=, out=, ldf_out=, valuation_year=, ay_count=, snapshot=,
+    paid_snapshot=, incurred_snapshot=, cumulative_year=, ldf_max_month=, selected=
+);
+    %local stage old_varname input_name output_name ldf_name
+           paid_count incurred_count paid_keep incurred_keep paid_renames incurred_renames
+           source_year target_year paid_ay incurred_ay cumulative_ay prior_paid current_paid
+           cumulative_incurred paid_source incurred_source snapshot_index snapshot_name;
+
+    %if %length(%superq(triangle)) = 0 or %length(%superq(out)) = 0 or
+        %length(%superq(ldf_out)) = 0 %then %do;
+        %put ERROR: Set the input triangle and both output tables.;
+        %return;
+    %end;
+    %let input_name = %upcase(&triangle);
+    %let output_name = %upcase(&out);
+    %let ldf_name = %upcase(&ldf_out);
+    %if %index(&input_name,.) = 0 %then %let input_name = WORK.&input_name;
+    %if %index(&output_name,.) = 0 %then %let output_name = WORK.&output_name;
+    %if %index(&ldf_name,.) = 0 %then %let ldf_name = WORK.&ldf_name;
+    %if &input_name = &output_name or &input_name = &ldf_name or
+        &output_name = &ldf_name %then %do;
+        %put ERROR: The imported table and the two output tables must be distinct.;
+        %return;
+    %end;
+    %if not %sysfunc(exist(&triangle,DATA)) %then %do;
+        %put ERROR: The imported table &triangle was not found.;
+        %return;
+    %end;
+
+    %do snapshot_index = 1 %to 2;
+        %if &snapshot_index = 1 %then %let snapshot_name = %upcase(&paid_snapshot);
+        %else %let snapshot_name = %upcase(&incurred_snapshot);
+        %if %length(%superq(snapshot_name)) %then %do;
+            %if %index(&snapshot_name,.) = 0 %then %let snapshot_name = WORK.&snapshot_name;
+            %if &snapshot_name = &output_name or &snapshot_name = &ldf_name %then %do;
+                %put ERROR: A snapshot input must be different from both output tables.;
+                %return;
+            %end;
+        %end;
+    %end;
+
+    %let old_varname = %sysfunc(getoption(validvarname,keyword));
+    %let stage = _rc%sysfunc(datetime(),hex16.);
+    options validvarname=any;
+
+    data work.&stage._layout;
+        length source_name $32 source_label heading $256 target_name $32;
+        array headings[2] $256 raw_label raw_name;
+        dsid = open("&triangle","I");
+        if dsid <= 0 then do;
+            put 'ERROR: Could not open the imported claims table.';
+            stop;
+        end;
+
+        do source_column = 1 to attrn(dsid,'NVARS');
+            source_name = varname(dsid,source_column);
+            source_label = varlabel(dsid,source_column);
+            raw_label = upcase(source_label);
+            raw_name = upcase(source_name);
+            dev_month = .;
+            target_name = '';
+            do candidate = 1 to dim(headings) while (missing(dev_month));
+                heading = compress(headings[candidate], , 'kad');
+                if prxmatch('/^(ACCIDENTYEAR|AY)((PAID|INCURRED)(LOSS)?)?[0-9]*$/',
+                            strip(heading)) then do;
+                    section + 1;
+                    section_start = source_column;
+                    dev_month = 0;
+                    target_name = 'AY';
+                end;
+                else if prxmatch('/^(X|DEV)?[_ ]*[0-9]+[_ ]*(MONTHS?[_ ]*[0-9]*)?$/',
+                                 strip(headings[candidate])) then do;
+                    months = input(prxchange('s/^(X|DEV)?[_ ]*([0-9]+).*$/$2/',1,
+                                             strip(headings[candidate])), ?? best32.);
+                    if months >= 12 and mod(months,12) = 0 then do;
+                        dev_month = months;
+                        target_name = cats('dev',months);
+                    end;
+                end;
+                else if prxmatch('/^[0-9]+[^0-9A-Z]+[0-9]+[_ ]*MONTHS?$/',
+                                 strip(headings[candidate])) then leave;
+            end;
+            if section > 0 then do;
+                section_column = source_column - section_start;
+                output;
+            end;
+        end;
+        rc = close(dsid);
+        keep section section_column source_column source_name source_label dev_month target_name;
+        stop;
+    run;
+    %if &syserr > 4 %then %goto done;
+
+    proc sql noprint;
+        select count(*) into :paid_count trimmed
+        from work.&stage._layout where section=1 and dev_month>0;
+        select count(*) into :incurred_count trimmed
+        from work.&stage._layout where section=2 and dev_month>0;
+
+        select nliteral(source_name)
+        into :paid_keep separated by ' '
+        from work.&stage._layout where section=1 and not missing(dev_month);
+        select cats(nliteral(source_name),'=',target_name)
+        into :paid_renames separated by ' '
+        from work.&stage._layout
+        where section=1 and not missing(dev_month) and upcase(source_name) ne upcase(target_name);
+        select nliteral(source_name)
+        into :incurred_keep separated by ' '
+        from work.&stage._layout where section=2 and not missing(dev_month);
+        select cats(nliteral(source_name),'=',target_name)
+        into :incurred_renames separated by ' '
+        from work.&stage._layout
+        where section=2 and not missing(dev_month) and upcase(source_name) ne upcase(target_name);
+
+        select coalesce(max(case when section=1 and section_column=0 then source_column end),0),
+               coalesce(max(case when section=2 and section_column=0 then source_column end),0),
+               coalesce(max(case when section=3 and section_column=0 then source_column end),0),
+               coalesce(max(case when section=3 and section_column=1 then source_column end),0),
+               coalesce(max(case when section=3 and section_column=3 then source_column end),0),
+               coalesce(max(case when section=3 and section_column=5 then source_column end),0)
+        into :paid_ay trimmed, :incurred_ay trimmed, :cumulative_ay trimmed,
+             :prior_paid trimmed, :current_paid trimmed, :cumulative_incurred trimmed
+        from work.&stage._layout;
+    quit;
+    %if &sqlrc ne 0 %then %goto done;
+
+    /* A legacy single triangle still uses the original input and outputs. */
+    %if &incurred_count = 0 %then %do;
+        %update_case_triangle(
+            triangle=&triangle, out=&out, ldf_out=&ldf_out, valuation_year=&valuation_year,
+            ay_count=&ay_count, snapshot=&snapshot, ldf_max_month=&ldf_max_month, selected=&selected
+        );
+        %goto done;
+    %end;
+    %if &paid_count = 0 %then %do;
+        %put ERROR: The first AY block does not contain a paid triangle.;
+        %goto done;
+    %end;
+    %if %length(%superq(snapshot)) %then %do;
+        %put ERROR: For two triangles, use RT_PAID_SNAPSHOT and RT_INCURRED_SNAPSHOT.;
+        %goto done;
+    %end;
+
+    data work.&stage._paid;
+        set &triangle(keep=&paid_keep
+            %if %length(%superq(paid_renames)) %then %do;
+                rename=(&paid_renames)
+            %end;
+        );
+    run;
+    %if &syserr > 4 %then %goto done;
+
+    data work.&stage._incurred;
+        set &triangle(keep=&incurred_keep
+            %if %length(%superq(incurred_renames)) %then %do;
+                rename=(&incurred_renames)
+            %end;
+        );
+    run;
+    %if &syserr > 4 %then %goto done;
+
+    data _null_;
+        set work.&stage._paid(keep=AY) work.&stage._incurred(keep=AY) end=last_row;
+        retain latest;
+        latest = max(latest, input(strip(AY), ?? best32.));
+        if last_row and not missing(latest) then call symputx('source_year', latest, 'L');
+    run;
+    %if &syserr > 4 or %length(%superq(source_year)) = 0 %then %goto done;
+
+    %let target_year = &valuation_year;
+    %if %length(%superq(target_year)) = 0 %then %let target_year = %eval(&source_year + 1);
+    %let paid_source = &paid_snapshot;
+    %let incurred_source = &incurred_snapshot;
+
+    %if &cumulative_ay > 0 and &prior_paid > 0 and &current_paid > 0 and
+        &cumulative_incurred > 0 %then %do;
+        %if %length(%superq(cumulative_year)) = 0 %then %do;
+            data _null_;
+                set work.&stage._layout(where=(section=3 and section_column=3));
+                heading = catx(' ', source_label, source_name);
+                position = prxmatch('/[12][0-9]{3}/', strip(heading));
+                if position > 0 then
+                    call symputx('cumulative_year', substr(heading,position,4), 'L');
+            run;
+        %end;
+
+        %if "%superq(cumulative_year)" = "%superq(target_year)" %then %do;
+            data work.&stage._paid_snapshot(keep=accident_year amount)
+                 work.&stage._incurred_snapshot(keep=accident_year amount);
+                length year_text paid_year incurred_year $32;
+                array columns[3] _temporary_ (&prior_paid &current_paid &cumulative_incurred);
+                array amounts[3] _temporary_;
+                dsid = open("&triangle","I");
+                if dsid <= 0 then stop;
+
+                rc = fetch(dsid);
+                do while (rc = 0);
+                    if vartype(dsid,&cumulative_ay) = 'C' then
+                        year_text = strip(getvarc(dsid,&cumulative_ay));
+                    else if not missing(getvarn(dsid,&cumulative_ay)) then
+                        year_text = strip(put(getvarn(dsid,&cumulative_ay),best12.));
+                    else year_text = '';
+
+                    if missing(year_text) then do;
+                        paid_year = strip(getvarc(dsid,&paid_ay));
+                        incurred_year = strip(getvarc(dsid,&incurred_ay));
+                        if paid_year = incurred_year then year_text = paid_year;
+                    end;
+
+                    if char(year_text,1) = '<' then accident_year = 0;
+                    else accident_year = input(year_text, ?? best32.);
+
+                    if not missing(accident_year) then do;
+                        do slot = 1 to dim(columns);
+                            if vartype(dsid,columns[slot]) = 'N' then
+                                amounts[slot] = getvarn(dsid,columns[slot]);
+                            else
+                                amounts[slot] = input(compress(getvarc(dsid,columns[slot]),','), ?? best32.);
+                        end;
+
+                        /* (1) + (3); the target AY has no prior-year balance. */
+                        if accident_year = &target_year and missing(amounts[1]) then amounts[1] = 0;
+                        if n(amounts[1],amounts[2]) = 2 then do;
+                            amount = amounts[1] + amounts[2];
+                            output work.&stage._paid_snapshot;
+                        end;
+                        /* Use the supplied cumulative incurred amount (5). */
+                        if not missing(amounts[3]) then do;
+                            amount = amounts[3];
+                            output work.&stage._incurred_snapshot;
+                        end;
+                    end;
+                    rc = fetch(dsid);
+                end;
+                rc = close(dsid);
+                stop;
+            run;
+            %if &syserr > 4 %then %goto done;
+            %if %length(%superq(paid_source)) = 0 %then %let paid_source = work.&stage._paid_snapshot;
+            %if %length(%superq(incurred_source)) = 0 %then %let incurred_source = work.&stage._incurred_snapshot;
+        %end;
+        %else %if %length(%superq(cumulative_year)) = 0 %then
+            %put NOTE: The cumulative block year was not found. Set RT_CUMULATIVE_YEAR to use it.;
+    %end;
+
+    %update_case_triangle(
+        triangle=work.&stage._paid, out=work.&stage._paid_triangle, ldf_out=work.&stage._paid_ldf,
+        valuation_year=&target_year, ay_count=&ay_count, snapshot=&paid_source,
+        ldf_max_month=&ldf_max_month, selected=&selected
+    );
+    %update_case_triangle(
+        triangle=work.&stage._incurred, out=work.&stage._incurred_triangle, ldf_out=work.&stage._incurred_ldf,
+        valuation_year=&target_year, ay_count=&ay_count, snapshot=&incurred_source,
+        ldf_max_month=&ldf_max_month, selected=&selected
+    );
+    %if not %sysfunc(exist(work.&stage._paid_triangle,DATA)) or
+        not %sysfunc(exist(work.&stage._incurred_triangle,DATA)) or
+        not %sysfunc(exist(work.&stage._paid_ldf,DATA)) or
+        not %sysfunc(exist(work.&stage._incurred_ldf,DATA)) %then %goto done;
+
+    data &out;
+        length loss_type $8;
+        set work.&stage._paid_triangle(in=paid) work.&stage._incurred_triangle;
+        if paid then loss_type = 'PAID';
+        else loss_type = 'INCURRED';
+    run;
+    %if &syserr > 4 %then %goto done;
+
+    data &ldf_out;
+        length loss_type $8;
+        set work.&stage._paid_ldf(in=paid) work.&stage._incurred_ldf;
+        if paid then loss_type = 'PAID';
+        else loss_type = 'INCURRED';
+    run;
+
+%done:
+    proc datasets library=work nolist nowarn;
+        delete &stage._layout &stage._paid &stage._incurred &stage._paid_snapshot
+               &stage._incurred_snapshot &stage._paid_triangle &stage._incurred_triangle
+               &stage._paid_ldf &stage._incurred_ldf / memtype=data;
+    quit;
+    options &old_varname;
+%mend;
+
+%run_reserve(
     triangle=&rt_input,
     out=&rt_output,
     ldf_out=&rt_ldf_output,
     valuation_year=&rt_valuation_year,
     ay_count=&rt_ay_count,
     snapshot=&rt_snapshot,
+    paid_snapshot=&rt_paid_snapshot,
+    incurred_snapshot=&rt_incurred_snapshot,
+    cumulative_year=&rt_cumulative_year,
     ldf_max_month=&rt_ldf_max_month,
     selected=&rt_selected
 );
