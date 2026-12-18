@@ -11,7 +11,7 @@ proc sql noprint;
 quit;
 libname src clear;
 
-%macro scan;
+%macro scan_sheets;
 %do i=1 %to &ns;
     proc import datafile="&excel" out=work._sheet dbms=xlsx replace;
         sheet="&&sheet&i";
@@ -51,4 +51,4 @@ libname src clear;
     quit;
 %end;
 %mend;
-%scan;
+%scan_sheets;
