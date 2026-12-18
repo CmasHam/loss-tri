@@ -9,7 +9,7 @@ numeric accident_year and amount. Include all years below the new cutoff,
 or their combined balance as accident_year=0. An explicit zero is retained.
 */
 %macro update_case_triangle(triangle=, valuation_year=, snapshot=);
-    %local first_year source_year input_ok old_varname column_renames month_labels;
+    %local first_year source_year input_ok old_varname column_renames year_heading month_labels;
 
     %if %length(%superq(triangle)) = 0 or
         %length(%superq(valuation_year)) = 0 %then %do;
@@ -33,7 +33,7 @@ or their combined balance as accident_year=0. An explicit zero is retained.
     %let input_ok = 0;
 
     data work._rt_history;
-        length column_names column_labels $2048 target_name $32 year_value $32;
+        length column_names column_labels $2048 target_name year_value $32 source_heading $256;
         array headings[2] $256 heading_name heading_label;
         array input_columns[0:11] _temporary_;
         array input_types[0:11] $1 _temporary_;
@@ -50,7 +50,7 @@ or their combined balance as accident_year=0. An explicit zero is retained.
             heading_label = compress(upcase(varlabel(dsid, variable)), , 'kad');
             slot = .;
             do heading = 1 to dim(headings) while (missing(slot));
-                if headings[heading] = 'ACCIDENTYEAR' then slot = 0;
+                if headings[heading] in ('ACCIDENTYEAR', 'AY') then slot = 0;
                 else if prxmatch('/^(X|DEV)?[0-9]+(MONTHS?)?$/', strip(headings[heading])) then do;
                     months = input(compress(headings[heading], , 'kd'), ?? best32.);
                     if months >= 12 and months <= 132 and mod(months, 12) = 0
@@ -65,7 +65,7 @@ or their combined balance as accident_year=0. An explicit zero is retained.
 
         do slot = 0 to 11;
             if missing(input_columns[slot]) then do;
-                if slot = 0 then put "ERROR: Accident Year column was not found.";
+                if slot = 0 then put "ERROR: Accident Year or AY column was not found.";
                 else do;
                     months = slot * 12;
                     put "ERROR: Missing development column for " months "months.";
@@ -74,7 +74,12 @@ or their combined balance as accident_year=0. An explicit zero is retained.
                 stop;
             end;
 
-            if slot = 0 then target_name = 'year_label';
+            if slot = 0 then do;
+                target_name = 'year_label';
+                source_heading = coalescec(varlabel(dsid, input_columns[slot]),
+                                           varname(dsid, input_columns[slot]));
+                call symputx('year_heading', quote(trim(source_heading), "'"), 'L');
+            end;
             else do;
                 months = slot * 12;
                 target_name = cats('dev', months);
@@ -212,7 +217,7 @@ or their combined balance as accident_year=0. An explicit zero is retained.
         set work._rt_wide(rename=(accident_year=_row_key));
         if _row_key = 0 then year_label = cats('<', &first_year);
         else year_label = put(_row_key, 4.);
-        label year_label='Accident Year' &month_labels;
+        label year_label=&year_heading &month_labels;
         drop _row_key;
         %if %length(%superq(column_renames)) %then %do;
             rename &column_renames;
