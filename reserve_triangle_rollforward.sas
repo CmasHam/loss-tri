@@ -4,7 +4,7 @@
 %let rt_inc_tri = WORK.INC_TRI;
 %let rt_paid_ldf = WORK.PAID_LDF;
 %let rt_inc_ldf = WORK.INC_LDF;
-%let rt_valuation_year = ;  /* Blank uses the latest accident year + 1. */
+%let rt_valuation_year = ;  /* Blank uses the cumulative claims year when available. */
 %let rt_ay_count = 10;      /* Detailed accident years, excluding the earlier-years row. */
 %let rt_snapshot = ;      /* Optional amount snapshot for a single triangle. */
 %let rt_paid_snapshot = ; /* Optional override for the paid target-year diagonal. */
@@ -26,6 +26,7 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     valuation_year=,
     ay_count=10,
     snapshot=,
+    cumulative=,
     ldf_max_month=,
     selected=MEAN
 );
@@ -270,18 +271,27 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
 
     data work.&stage._values;
         set work.&stage._history(in=historical)
+        %if %length(%superq(cumulative)) %then %do;
+            &cumulative(in=embedded keep=accident_year eval_year amount)
+        %end;
         %if %length(%superq(snapshot)) %then %do;
             &snapshot(keep=accident_year amount)
         %end;
         ;
-        from_snapshot = not historical;
         if historical then do;
-            if eval_year < %eval(&first_year - 1) or eval_year > &source_year then delete;
+            from_snapshot = 0;
+            if eval_year > &source_year then delete;
         end;
+        %if %length(%superq(cumulative)) %then %do;
+            else if embedded then from_snapshot = 1;
+        %end;
         else do;
-            if missing(accident_year) or accident_year > &valuation_year then delete;
+            from_snapshot = 2;
             eval_year = &valuation_year;
         end;
+
+        if missing(accident_year) or accident_year > &valuation_year or
+           eval_year < %eval(&first_year - 1) or eval_year > &valuation_year then delete;
         if accident_year < &first_year then accident_year = 0;
     run;
     %if &syserr > 4 %then %goto finish;
@@ -314,15 +324,19 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     proc sql;
         create table work.&stage._long as
         select g.accident_year, g.dev_month,
-               case when s.from_snapshot = 1 then s.amount
+               case when s.from_snapshot = 2 then s.amount
+                    when c.from_snapshot = 1 then c.amount
                     else h.amount end as amount
         from work.&stage._grid as g
         left join work.&stage._totals as h
           on g.accident_year = h.accident_year and g.eval_year = h.eval_year
          and h.from_snapshot = 0
+        left join work.&stage._totals as c
+          on g.accident_year = c.accident_year and g.eval_year = c.eval_year
+         and c.from_snapshot = 1
         left join work.&stage._totals as s
           on g.accident_year = s.accident_year and g.eval_year = s.eval_year
-         and s.from_snapshot = 1
+         and s.from_snapshot = 2
         order by g.accident_year, g.dev_month;
     quit;
     %if &sqlrc ne 0 %then %goto finish;
@@ -442,7 +456,7 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     %local stage old_varname names_ok
            paid_count incurred_count paid_keep incurred_keep paid_renames incurred_renames
            source_year target_year paid_ay incurred_ay cumulative_ay prior_paid current_paid
-           cumulative_incurred paid_source incurred_source;
+           cumulative_incurred paid_cumulative incurred_cumulative has_cumulative;
 
     %let names_ok = 0;
     data _null_;
@@ -613,13 +627,10 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
     run;
     %if &syserr > 4 or %length(%superq(source_year)) = 0 %then %goto done;
 
-    %let target_year = &valuation_year;
-    %if %length(%superq(target_year)) = 0 %then %let target_year = %eval(&source_year + 1);
-    %let paid_source = &paid_snapshot;
-    %let incurred_source = &incurred_snapshot;
-
+    %let has_cumulative = 0;
     %if &cumulative_ay > 0 and &prior_paid > 0 and &current_paid > 0 and
         &cumulative_incurred > 0 %then %do;
+        %let has_cumulative = 1;
         %if %length(%superq(cumulative_year)) = 0 %then %do;
             data _null_;
                 set work.&stage._layout(where=(section=3 and section_column=3));
@@ -629,10 +640,30 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
                     call symputx('cumulative_year', substr(heading,position,4), 'L');
             run;
         %end;
+        %if %length(%superq(cumulative_year)) = 0 %then %do;
+            %put ERROR: Set RT_CUMULATIVE_YEAR to the year of the cumulative claims block.;
+            %goto done;
+        %end;
+        %if %sysfunc(notdigit(%superq(cumulative_year))) %then %do;
+            %put ERROR: RT_CUMULATIVE_YEAR must be a year.;
+            %goto done;
+        %end;
+    %end;
 
-        %if "%superq(cumulative_year)" = "%superq(target_year)" %then %do;
-            data work.&stage._paid_bal(keep=accident_year amount)
-                 work.&stage._inc_bal(keep=accident_year amount);
+    %let target_year = &valuation_year;
+    %if %length(%superq(target_year)) = 0 %then %do;
+        %if &has_cumulative %then %let target_year = %sysfunc(max(&source_year,&cumulative_year));
+        %else %let target_year = %eval(&source_year + 1);
+    %end;
+    %else %if %sysfunc(notdigit(%superq(target_year))) %then %do;
+        %put ERROR: RT_VALUATION_YEAR must be a year.;
+        %goto done;
+    %end;
+
+    %if &has_cumulative %then %do;
+        %if &cumulative_year <= &target_year %then %do;
+            data work.&stage._paid_bal(keep=accident_year eval_year amount)
+                 work.&stage._inc_bal(keep=accident_year eval_year amount);
                 length year_text paid_year incurred_year $32;
                 array columns[3] _temporary_ (&prior_paid &current_paid &cumulative_incurred);
                 array amounts[3] _temporary_;
@@ -656,7 +687,8 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
                     if char(year_text,1) = '<' then accident_year = 0;
                     else accident_year = input(year_text, ?? best32.);
 
-                    if not missing(accident_year) then do;
+                    if not missing(accident_year) and accident_year <= &cumulative_year then do;
+                        eval_year = &cumulative_year;
                         do slot = 1 to dim(columns);
                             if vartype(dsid,columns[slot]) = 'N' then
                                 amounts[slot] = getvarn(dsid,columns[slot]);
@@ -664,8 +696,8 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
                                 amounts[slot] = input(compress(getvarc(dsid,columns[slot]),','), ?? best32.);
                         end;
 
-                        /* (1) + (3); the target AY has no prior-year balance. */
-                        if accident_year = &target_year and missing(amounts[1]) then amounts[1] = 0;
+                        /* (1) + (3); the new AY has no prior-year balance. */
+                        if accident_year = &cumulative_year and missing(amounts[1]) then amounts[1] = 0;
                         if n(amounts[1],amounts[2]) = 2 then do;
                             amount = amounts[1] + amounts[2];
                             output work.&stage._paid_bal;
@@ -682,22 +714,21 @@ Optional SNAPSHOT contains numeric accident_year and amount for the new year-end
                 stop;
             run;
             %if &syserr > 4 %then %goto done;
-            %if %length(%superq(paid_source)) = 0 %then %let paid_source = work.&stage._paid_bal;
-            %if %length(%superq(incurred_source)) = 0 %then %let incurred_source = work.&stage._inc_bal;
+            %let paid_cumulative = work.&stage._paid_bal;
+            %let incurred_cumulative = work.&stage._inc_bal;
         %end;
-        %else %if %length(%superq(cumulative_year)) = 0 %then
-            %put NOTE: The cumulative block year was not found. Set RT_CUMULATIVE_YEAR to use it.;
+        %else %put NOTE: The cumulative claims year &cumulative_year follows the requested valuation year &target_year.;
     %end;
 
     %update_case_triangle(
         triangle=work.&stage._paid, out=work.&stage._paid_tri, ldf_out=work.&stage._paid_ldf,
-        valuation_year=&target_year, ay_count=&ay_count, snapshot=&paid_source,
-        ldf_max_month=&ldf_max_month, selected=&selected
+        valuation_year=&target_year, ay_count=&ay_count, snapshot=&paid_snapshot,
+        cumulative=&paid_cumulative, ldf_max_month=&ldf_max_month, selected=&selected
     );
     %update_case_triangle(
         triangle=work.&stage._incurred, out=work.&stage._inc_tri, ldf_out=work.&stage._inc_ldf,
-        valuation_year=&target_year, ay_count=&ay_count, snapshot=&incurred_source,
-        ldf_max_month=&ldf_max_month, selected=&selected
+        valuation_year=&target_year, ay_count=&ay_count, snapshot=&incurred_snapshot,
+        cumulative=&incurred_cumulative, ldf_max_month=&ldf_max_month, selected=&selected
     );
     %if not %sysfunc(exist(work.&stage._paid_tri,DATA)) or
         not %sysfunc(exist(work.&stage._inc_tri,DATA)) or
