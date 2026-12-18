@@ -1,19 +1,35 @@
+/* Settings: edit these values before running the program. */
+%let rt_input = WORK.IMPORT;
+%let rt_output = WORK.TRIANGLE_UPDATED;
+%let rt_valuation_year = 2025;
+%let rt_snapshot = ;  /* Optional: imported balances at the target year-end. */
+
 /*
-Update the triangle already imported into SAS EG. The layout is based on
+Read the imported SAS EG triangle and write the rolled triangle to OUT.
+The input layout is based on
 loss-tri/data: Accident Year, 12 month, 24 month, ..., 132 month.
 Accident Year is character, with an earlier-years row such as <2016.
-The old <2016 row is indexed as AY 2015, so its 132 month is year-end 2025.
+For example, <2015 is indexed as AY 2014, so its 132 month is year-end 2024.
 
 Use SNAPSHOT only if new year-end balances are available. It must contain
 numeric accident_year and amount. Include all years below the new cutoff,
 or their combined balance as accident_year=0. An explicit zero is retained.
 */
-%macro update_case_triangle(triangle=, valuation_year=, snapshot=);
+%macro update_case_triangle(triangle=, out=WORK.TRIANGLE_UPDATED, valuation_year=, snapshot=);
     %local first_year source_year input_ok old_varname column_renames year_heading month_labels;
+    %local source_name result_name snapshot_name;
 
-    %if %length(%superq(triangle)) = 0 or
+    %if %length(%superq(triangle)) = 0 or %length(%superq(out)) = 0 or
         %length(%superq(valuation_year)) = 0 %then %do;
-        %put ERROR: Set TRIANGLE and VALUATION_YEAR.;
+        %put ERROR: Set TRIANGLE, OUT and VALUATION_YEAR.;
+        %return;
+    %end;
+    %let source_name = %upcase(&triangle);
+    %let result_name = %upcase(&out);
+    %if %index(&source_name,.) = 0 %then %let source_name = WORK.&source_name;
+    %if %index(&result_name,.) = 0 %then %let result_name = WORK.&result_name;
+    %if &source_name = &result_name %then %do;
+        %put ERROR: The output table must be different from the input table.;
         %return;
     %end;
     %if not %sysfunc(exist(&triangle, DATA)) %then %do;
@@ -21,6 +37,12 @@ or their combined balance as accident_year=0. An explicit zero is retained.
         %return;
     %end;
     %if %length(%superq(snapshot)) %then %do;
+        %let snapshot_name = %upcase(&snapshot);
+        %if %index(&snapshot_name,.) = 0 %then %let snapshot_name = WORK.&snapshot_name;
+        %if &snapshot_name = &result_name %then %do;
+            %put ERROR: The output table must be different from the snapshot table.;
+            %return;
+        %end;
         %if not %sysfunc(exist(&snapshot, DATA)) %then %do;
             %put ERROR: The imported snapshot table &snapshot was not found.;
             %return;
@@ -57,9 +79,12 @@ or their combined balance as accident_year=0. An explicit zero is retained.
                         then slot = months / 12;
                 end;
             end;
+            /* Use the first matching column when the right block repeats AY. */
             if not missing(slot) then do;
-                input_columns[slot] = variable;
-                input_types[slot] = vartype(dsid, variable);
+                if missing(input_columns[slot]) then do;
+                    input_columns[slot] = variable;
+                    input_types[slot] = vartype(dsid, variable);
+                end;
             end;
         end;
 
@@ -212,7 +237,7 @@ or their combined balance as accident_year=0. An explicit zero is retained.
     run;
     %if &syserr > 4 %then %goto finish;
 
-    data &triangle;
+    data &out;
         length year_label $32;
         set work._rt_wide(rename=(accident_year=_row_key));
         if _row_key = 0 then year_label = cats('<', &first_year);
@@ -228,9 +253,9 @@ or their combined balance as accident_year=0. An explicit zero is retained.
     options &old_varname;
 %mend;
 
-/* Use the existing output table name from the SAS EG import task. */
 %update_case_triangle(
-    triangle=WORK.IMPORT,
-    valuation_year=2026,
-    snapshot=
+    triangle=&rt_input,
+    out=&rt_output,
+    valuation_year=&rt_valuation_year,
+    snapshot=&rt_snapshot
 );

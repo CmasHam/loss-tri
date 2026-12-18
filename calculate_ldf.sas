@@ -1,13 +1,24 @@
-/*
-Read the cumulative amounts on the left side of the imported triangle.
-Write accident-year factors and four summary rows to WORK.LDF.
-The imported triangle is read-only. Change TRIANGLE to its SAS EG table name.
-*/
-%macro calculate_ldf(triangle=WORK.IMPORT);
-    %local name_option calculation_ok factor_columns;
+/* Settings: use the rolled triangle, or set LDF_INPUT to the imported table. */
+%let ldf_input = WORK.TRIANGLE_UPDATED;
+%let ldf_output = WORK.LDF;
 
-    %if %upcase(&triangle) = WORK.LDF or %upcase(&triangle) = LDF %then %do;
-        %put ERROR: Specify the imported triangle as input. WORK.LDF is the output.;
+/*
+Read cumulative amounts from the chosen triangle.
+Write accident-year factors and four summary rows to OUT.
+*/
+%macro calculate_ldf(triangle=WORK.IMPORT, out=WORK.LDF);
+    %local name_option calculation_ok factor_columns source_name result_name;
+
+    %if %length(%superq(triangle)) = 0 or %length(%superq(out)) = 0 %then %do;
+        %put ERROR: Set TRIANGLE and OUT.;
+        %return;
+    %end;
+    %let source_name = %upcase(&triangle);
+    %let result_name = %upcase(&out);
+    %if %index(&source_name,.) = 0 %then %let source_name = WORK.&source_name;
+    %if %index(&result_name,.) = 0 %then %let result_name = WORK.&result_name;
+    %if &source_name = &result_name %then %do;
+        %put ERROR: The output table must be different from the input table.;
         %return;
     %end;
     %if not %sysfunc(exist(&triangle, DATA)) %then %do;
@@ -149,7 +160,7 @@ The imported triangle is read-only. Change TRIANGLE to its SAS EG table name.
     run;
 
     %if &syserr <= 4 and &calculation_ok = 1 %then %do;
-        data work.ldf;
+        data &out;
             set work._ldf_calculated;
         run;
     %end;
@@ -157,4 +168,4 @@ The imported triangle is read-only. Change TRIANGLE to its SAS EG table name.
     options &name_option;
 %mend;
 
-%calculate_ldf(triangle=WORK.IMPORT);
+%calculate_ldf(triangle=&ldf_input, out=&ldf_output);
