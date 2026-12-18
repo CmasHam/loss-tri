@@ -32,84 +32,1286 @@ NOTE: Writing HTML5(EGHTML) Body file: EGHTML
 29         
 30         
 31         %let excel = C:\Users\115059\Desktop\賠款準備金\SAS測試\多險種測試.xlsx;
-32         options validvarname=any validmemname=extend;
-33         
-34         libname src xlsx "&excel" access=readonly;
+32         %let valuation_year=;
+33         %let selected=MEAN;
+34         options validvarname=any validmemname=extend;
+35         %macro update_case_triangle(
+36             triangle=,
+37             out=WORK.TRIANGLE_UPDATED,
+38             ldf_out=WORK.LDF,
+39             valuation_year=,
+40             ay_count=10,
+41             snapshot=,
+42             cumulative=,
+43             ldf_max_month=,
+44             selected=MEAN,
+45             large=, large_kind=PAID
+46         );
+47             %local first_year source_year old_varname column_renames year_heading month_labels stage;
+48             %local year_column year_type age_count age_months age_columns age_types;
+49             %local pair_count earlier_columns later_columns factor_columns selected_row;
+50             %local source_name result_name ldf_name snapshot_name;
+51         
+52             %if %length(%superq(triangle)) = 0 or %length(%superq(out)) = 0 or
+53                 %length(%superq(ldf_out)) = 0 %then %do;
+54                 %put ERROR: Set TRIANGLE, OUT and LDF_OUT.;
+55                 %return;
+56             %end;
+57             %let source_name = %upcase(&triangle);
+2                                                             SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+58             %let result_name = %upcase(&out);
+59             %let ldf_name = %upcase(&ldf_out);
+60             %if %index(&source_name,.) = 0 %then %let source_name = WORK.&source_name;
+61             %if %index(&result_name,.) = 0 %then %let result_name = WORK.&result_name;
+62             %if %index(&ldf_name,.) = 0 %then %let ldf_name = WORK.&ldf_name;
+63             %if &source_name = &result_name or &source_name = &ldf_name or
+64                 &result_name = &ldf_name %then %do;
+65                 %put ERROR: The triangle input and the two output tables must be distinct.;
+66                 %return;
+67             %end;
+68             %if not %sysfunc(exist(&triangle, DATA)) %then %do;
+69                 %put ERROR: The imported triangle table &triangle was not found.;
+70                 %return;
+71             %end;
+72             %if %length(%superq(snapshot)) %then %do;
+73                 %let snapshot_name = %upcase(&snapshot);
+74                 %if %index(&snapshot_name,.) = 0 %then %let snapshot_name = WORK.&snapshot_name;
+75                 %if &snapshot_name = &result_name or &snapshot_name = &ldf_name %then %do;
+76                     %put ERROR: The snapshot table must be different from both output tables.;
+77                     %return;
+78                 %end;
+79                 %if not %sysfunc(exist(&snapshot, DATA)) %then %do;
+80                     %put ERROR: The imported snapshot table &snapshot was not found.;
+81                     %return;
+82                 %end;
+83             %end;
+84         
+85             %if %length(%superq(ay_count)) = 0 %then %let ay_count = 10;
+86             %if %sysfunc(notdigit(%superq(ay_count))) %then %do;
+87                 %put ERROR: AY_COUNT must be a positive integer.;
+88                 %return;
+89             %end;
+90             %if &ay_count = 0 %then %do;
+91                 %put ERROR: AY_COUNT must be a positive integer.;
+92                 %return;
+93             %end;
+94             %if %length(%superq(valuation_year)) %then %do;
+95                 %if %sysfunc(notdigit(%superq(valuation_year))) %then %do;
+96                     %put ERROR: VALUATION_YEAR must be an integer.;
+97                     %return;
+98                 %end;
+99             %end;
+100            %if %length(%superq(ldf_max_month)) = 0 %then
+101                %let ldf_max_month = %sysfunc(max(24,%eval(12 * &ay_count)));
+102            %if %sysfunc(notdigit(%superq(ldf_max_month))) %then %do;
+103                %put ERROR: LDF_MAX_MONTH must be an annual development age, such as 120.;
+104                %return;
+105            %end;
+106            %if &ldf_max_month < 24 or %sysfunc(mod(&ldf_max_month,12)) ne 0 %then %do;
+107                %put ERROR: LDF_MAX_MONTH must be an annual development age, such as 120.;
+108                %return;
+109            %end;
+110        
+111            %let selected = %upcase(&selected);
+112            %if "&selected" = "MEAN" %then %let selected_row = 1;
+113            %else %if "&selected" = "TRIMMED" %then %let selected_row = 2;
+114            %else %if "&selected" = "WEIGHTED" %then %let selected_row = 3;
+115            %else %do;
+3                                                             SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+116                %put ERROR: SELECTED must be MEAN, TRIMMED or WEIGHTED.;
+117                %return;
+118            %end;
+119        
+120            %let old_varname = %sysfunc(getoption(validvarname, keyword));
+121            %let stage = _rt%substr(%sysfunc(datetime(),hex16.),7,10);
+122            options validvarname=any;
+123        
+124            /* Discover the source columns once, in their original order. */
+125            data work.&stage._columns;
+126                length source_name $32 source_label $256 source_type $1 target_name $32;
+127                array headings[2] $256 heading_label heading_name;
+128                dsid = open("&triangle", "I");
+129                if dsid <= 0 then do;
+130                    put "ERROR: Unable to open &triangle..";
+131                    stop;
+132                end;
+133        
+134                do source_column = 1 to attrn(dsid, 'nvars');
+135                    source_name = varname(dsid, source_column);
+136                    source_label = varlabel(dsid, source_column);
+137                    source_type = vartype(dsid, source_column);
+138                    heading_name = upcase(source_name);
+139                    heading_label = upcase(source_label);
+140                    dev_month = .;
+141        
+142                    do heading = 1 to dim(headings) while (missing(dev_month));
+143                        if prxmatch('/^(ACCIDENTYEAR|AY)((PAID|INCURRED)(LOSS)?)?[0-9]*$/',
+144                                    compress(headings[heading], , 'kad')) then dev_month = 0;
+145                        else if prxmatch('/^(X|DEV)?[_ ]*[0-9]+[_ ]*(MONTHS?)?$/',
+146                                         strip(headings[heading])) then do;
+147                            months = input(compress(headings[heading], , 'kd'), ?? best32.);
+148                            if months >= 12 and mod(months,12) = 0 then dev_month = months;
+149                        end;
+150                        else if prxmatch('/^[0-9]+[^0-9A-Z]+[0-9]+[_ ]*MONTHS?$/',
+151                                         strip(headings[heading])) then leave;
+152                    end;
+153        
+154                    if not missing(dev_month) then do;
+155                        if dev_month = 0 then target_name = 'year_label';
+156                        else target_name = cats('dev', dev_month);
+157                        output;
+158                    end;
+159                end;
+160                rc = close(dsid);
+161                keep source_column source_name source_label source_type dev_month target_name;
+162                stop;
+163            run;
+164            %if &syserr > 4 %then %goto finish;
+165        
+166            /* Prefer the first AY column if an imported sheet also contains old LDFs. */
+167            proc sort data=work.&stage._columns equals nodupkey;
+168                by dev_month;
+169            run;
+170            %if &syserr > 4 %then %goto finish;
+171        
+172            proc sql noprint;
+173                select source_column, source_type, quote(trim(coalescec(source_label, source_name)), "'")
+4                                                             SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+174                into :year_column trimmed, :year_type trimmed, :year_heading trimmed
+175                from work.&stage._columns
+176                where dev_month = 0;
+177        
+178                select count(*) into :age_count trimmed
+179                from work.&stage._columns
+180                where dev_month > 0;
+181        
+182                select dev_month, source_column, quote(source_type, "'")
+183                into :age_months separated by ' ', :age_columns separated by ' ', :age_types separated by ' '
+184                from work.&stage._columns
+185                where dev_month > 0
+186                order by dev_month;
+187        
+188                select cats(target_name, '=', nliteral(source_name))
+189                into :column_renames separated by ' '
+190                from work.&stage._columns
+191                where upcase(target_name) ne upcase(source_name);
+192        
+193                select cats(target_name, '=', quote(catx(' ', dev_month, 'month'), "'"))
+194                into :month_labels separated by ' '
+195                from work.&stage._columns
+196                where dev_month > 0;
+197            quit;
+198            %if &sqlrc ne 0 %then %goto finish;
+199        
+200            %if %length(%superq(year_column)) = 0 or &age_count = 0 %then %do;
+201                %put ERROR: The imported table must contain an AY column and annual development columns.;
+202                %goto finish;
+203            %end;
+204            %if &year_type ne C %then %do;
+205                %put ERROR: Import Accident Year as character to preserve values such as <2015.;
+206                %goto finish;
+207            %end;
+208        
+209            proc sql noprint;
+210                select earlier.target_name, later.target_name,
+211                       nliteral(cats(earlier.dev_month, '-', later.dev_month, 'month'))
+212                into :earlier_columns separated by ' ', :later_columns separated by ' ',
+213                     :factor_columns separated by ' '
+214                from work.&stage._columns as earlier
+215                inner join work.&stage._columns as later
+216                  on later.dev_month = earlier.dev_month + 12
+217                where earlier.dev_month > 0 and later.dev_month <= &ldf_max_month
+218                order by earlier.dev_month;
+219            quit;
+220            %if &sqlrc ne 0 %then %goto finish;
+221            %let pair_count = &sqlobs;
+222            %if &pair_count = 0 or %length(%superq(factor_columns)) = 0 %then %do;
+223                %put ERROR: No adjacent development columns were found within LDF_MAX_MONTH.;
+224                %goto finish;
+225            %end;
+226        
+227            /* Convert each existing amount to an accident year and a valuation year. */
+228            data work.&stage._history;
+229                length year_value $32;
+230                array development_months[&age_count] _temporary_ (&age_months);
+231                array input_columns[&age_count] _temporary_ (&age_columns);
+5                                                             SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+232                array input_types[&age_count] $1 _temporary_ (&age_types);
+233        
+234                dsid = open("&triangle", "I");
+235                if dsid <= 0 then do;
+236                    put "ERROR: Unable to open &triangle..";
+237                    stop;
+238                end;
+239                rc = fetch(dsid);
+240                do while (rc = 0);
+241                    year_value = strip(getvarc(dsid, &year_column));
+242                    if not missing(year_value) then do;
+243                        if char(year_value,1) = '<' then do;
+244                            anchor_year = input(substr(year_value,2), ?? best32.) - 1;
+245                            accident_year = 0;
+246                        end;
+247                        else do;
+248                            accident_year = input(year_value, ?? best32.);
+249                            anchor_year = accident_year;
+250                            latest_year = max(latest_year, accident_year);
+251                        end;
+252        
+253                        if missing(anchor_year) or anchor_year < 1 or int(anchor_year) ne anchor_year then do;
+254                            put "ERROR: Invalid Accident Year value: " year_value;
+255                            rc = close(dsid);
+256                            stop;
+257                        end;
+258        
+259                        do slot = 1 to dim(development_months);
+260                            eval_year = anchor_year + development_months[slot] / 12 - 1;
+261                            if input_types[slot] = 'N' then
+262                                amount = getvarn(dsid, input_columns[slot]);
+263                            else
+264                                amount = input(compress(getvarc(dsid, input_columns[slot]), ','), ?? best32.);
+265                            output;
+266                        end;
+267                    end;
+268                    rc = fetch(dsid);
+269                end;
+270                rc = close(dsid);
+271        
+272                if missing(latest_year) then put 'ERROR: No detailed accident years were found.';
+273                else call symputx('source_year', latest_year, 'L');
+274                keep accident_year eval_year amount;
+275                stop;
+276            run;
+277            %if &syserr > 4 or %length(%superq(source_year)) = 0 %then %goto finish;
+278        
+279            %if %length(%superq(valuation_year)) = 0 %then %let valuation_year = %eval(&source_year + 1);
+280            %if &valuation_year < &source_year %then %do;
+281                %put ERROR: The target year cannot precede the latest detailed accident year.;
+282                %goto finish;
+283            %end;
+284            %let first_year = %eval(&valuation_year - &ay_count + 1);
+285        
+286            data work.&stage._values;
+287                set work.&stage._history(in=historical)
+288                %if %length(%superq(cumulative)) %then %do;
+289                    &cumulative(in=embedded keep=accident_year eval_year amount)
+6                                                             SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+290                %end;
+291                %if %length(%superq(snapshot)) %then %do;
+292                    &snapshot(keep=accident_year amount)
+293                %end;
+294                ;
+295                if historical then do;
+296                    from_snapshot = 0;
+297                    if eval_year > &source_year then delete;
+298                end;
+299                %if %length(%superq(cumulative)) %then %do;
+300                    else if embedded then from_snapshot = 1;
+301                %end;
+302                else do;
+303                    from_snapshot = 2;
+304                    eval_year = &valuation_year;
+305                end;
+306        
+307                if missing(accident_year) or accident_year > &valuation_year or
+308                   eval_year < %eval(&first_year - 1) or eval_year > &valuation_year then delete;
+309                if accident_year < &first_year then accident_year = 0;
+310            run;
+311            %if &syserr > 4 %then %goto finish;
+312        
+313            proc sql;
+314                create table work.&stage._totals as
+315                select accident_year, eval_year, from_snapshot,
+316                       case when count(amount) = count(*) then sum(amount)
+317                            else . end as amount
+318                from work.&stage._values
+319                group by accident_year, eval_year, from_snapshot;
+320            quit;
+321            %if &sqlrc ne 0 %then %goto finish;
+322        
+323            data work.&stage._grid;
+324                array development_months[&age_count] _temporary_ (&age_months);
+325                do accident_year = 0, &first_year to &valuation_year;
+326                    anchor_year = accident_year;
+327                    if accident_year = 0 then anchor_year = &first_year - 1;
+328                    do slot = 1 to dim(development_months);
+329                        dev_month = development_months[slot];
+330                        eval_year = anchor_year + dev_month / 12 - 1;
+331                        output;
+332                    end;
+333                end;
+334                keep accident_year dev_month eval_year;
+335            run;
+336            %if &syserr > 4 %then %goto finish;
+337        
+338            proc sql;
+339                create table work.&stage._long as
+340                select g.accident_year, g.dev_month,
+341                       case when s.from_snapshot = 2 then s.amount
+342                            when c.from_snapshot = 1 then c.amount
+343                            else h.amount end as amount
+344                from work.&stage._grid as g
+345                left join work.&stage._totals as h
+346                  on g.accident_year = h.accident_year and g.eval_year = h.eval_year
+347                 and h.from_snapshot = 0
+7                                                             SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+348                left join work.&stage._totals as c
+349                  on g.accident_year = c.accident_year and g.eval_year = c.eval_year
+350                 and c.from_snapshot = 1
+351                left join work.&stage._totals as s
+352                  on g.accident_year = s.accident_year and g.eval_year = s.eval_year
+353                 and s.from_snapshot = 2
+354                order by g.accident_year, g.dev_month;
+355            quit;
+356            %if &sqlrc ne 0 %then %goto finish;
+357        
+358            proc transpose data=work.&stage._long out=work.&stage._wide(drop=_name_) prefix=dev;
+359                by accident_year;
+360                id dev_month;
+361                var amount;
+362            run;
+363            %if &syserr > 4 %then %goto finish;
+364        
+365            /* Adjust only the private LDF basis, never the published triangle. */
+366            %if %length(%superq(large)) %then %do;
+367                proc sql;
+368                    create table work.&stage._basis as
+369                    select t.accident_year, t.dev_month,
+370                           case when missing(t.amount) then .
+371                                else t.amount - coalesce(sum(
+372                                %if &large_kind = PAID %then %do;
+373                                    l.paid
+374                                %end;
+375                                %else %do;
+376                                    l.incurred
+377                                %end;
+378                                ),0) end as amount
+379                    from work.&stage._long t
+380                    left join &large l
+381                      on t.accident_year=l.accident_year
+382                     and t.dev_month=l.dev_month
+383                    group by t.accident_year,t.dev_month,t.amount
+384                    order by t.accident_year,t.dev_month;
+385                quit;
+386                %if &sqlrc ne 0 %then %goto finish;
+387                proc transpose data=work.&stage._basis out=work.&stage._ldfwide(drop=_name_) prefix=dev;
+388                    by accident_year;
+389                    id dev_month;
+390                    var amount;
+391                run;
+392            %end;
+393            %else %do;
+394                data work.&stage._ldfwide;
+395                    set work.&stage._wide;
+396                run;
+397            %end;
+398            %if &syserr > 4 %then %goto finish;
+399        
+400            /* Use the adjusted numeric triangle only for LDF calculations. */
+401            data work.&stage._ldf;
+402                length 'Accident Year'n $32;
+403                set work.&stage._ldfwide end=last_row;
+404                array earlier_amounts[&pair_count] &earlier_columns;
+405                array later_amounts[&pair_count] &later_columns;
+8                                                             SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+406                array factors[&pair_count] &factor_columns;
+407                format &factor_columns 12.9;
+408                keep 'Accident Year'n &factor_columns;
+409        
+410                array pair_counts[&pair_count] _temporary_;
+411                array factor_sums[&pair_count] _temporary_;
+412                array smallest[&pair_count] _temporary_;
+413                array largest[&pair_count] _temporary_;
+414                array earlier_sums[&pair_count] _temporary_;
+415                array later_sums[&pair_count] _temporary_;
+416        
+417                if accident_year > 0 then do;
+418                    'Accident Year'n = put(accident_year, 4.);
+419                    call missing(of factors[*]);
+420                    do age = 1 to dim(factors);
+421                        earlier = earlier_amounts[age];
+422                        later = later_amounts[age];
+423                        if n(earlier, later) = 2 and earlier ne 0 then do;
+424                            factors[age] = later / earlier;
+425                            pair_counts[age] = sum(pair_counts[age], 1);
+426                            factor_sums[age] = sum(factor_sums[age], factors[age]);
+427                            smallest[age] = min(smallest[age], factors[age]);
+428                            largest[age] = max(largest[age], factors[age]);
+429                            earlier_sums[age] = sum(earlier_sums[age], earlier);
+430                            later_sums[age] = sum(later_sums[age], later);
+431                        end;
+432                    end;
+433                    if n(of factors[*]) > 0 then output;
+434                end;
+435        
+436                if last_row then do;
+437                    do summary = 1 to 4;
+438                        select (summary);
+439                            when (1) 'Accident Year'n = '平均';
+440                            when (2) 'Accident Year'n = '扣最大最小';
+441                            when (3) 'Accident Year'n = '加權平均';
+442                            when (4) 'Accident Year'n = '選定';
+443                        end;
+444        
+445                        method = summary;
+446                        if summary = 4 then method = &selected_row;
+447        
+448                        do age = 1 to dim(factors);
+449                            factors[age] = .;
+450                            if pair_counts[age] > 0 then do;
+451                                select (method);
+452                                    when (1) factors[age] = factor_sums[age] / pair_counts[age];
+453                                    when (2) do;
+454                                        if pair_counts[age] >= 3 then
+455                                            factors[age] = (factor_sums[age] - smallest[age] - largest[age])
+456                                                         / (pair_counts[age] - 2);
+457                                    end;
+458                                    when (3) do;
+459                                        if earlier_sums[age] ne 0 then
+460                                            factors[age] = later_sums[age] / earlier_sums[age];
+461                                    end;
+462                                end;
+463                            end;
+9                                                             SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+464                        end;
+465                        output;
+466                    end;
+467                end;
+468            run;
+469            %if &syserr > 4 %then %goto finish;
+470        
+471            data &out;
+472                length year_label $32;
+473                set work.&stage._wide(rename=(accident_year=_row_key));
+474                if _row_key = 0 then year_label = cats('<', &first_year);
+475                else year_label = put(_row_key, 4.);
+476                label year_label=&year_heading &month_labels;
+477                drop _row_key;
+478                %if %length(%superq(column_renames)) %then %do;
+479                    rename &column_renames;
+480                %end;
+481            run;
+482        
+483            %if &syserr > 4 %then %goto finish;
+484        
+485            data &ldf_out;
+486                set work.&stage._ldf;
+487            run;
+488        
+489        %finish:
+490            /* Remove only the work tables created by this run. */
+491            proc datasets library=work nolist nowarn;
+492                delete &stage._columns &stage._history &stage._values &stage._totals &stage._grid
+493                       &stage._long &stage._wide &stage._basis &stage._ldfwide &stage._ldf / memtype=data;
+494            quit;
+495        
+496            options &old_varname;
+497        %mend;
+498        
+499        
+500        %macro one_sheet;
+501        proc import datafile="&excel" out=work._ms_raw dbms=xlsx replace;
+502         sheet="&&sheet&i"; getnames=no;
+503        run;
+504        %if &syserr>4 %then %return;
+505        %local cy sy ages;
+506        %let cy=;
+507        %let sy=;
+508        %let ages=;
+509        data work._ms_cells;
+510         length cell $512;
+511         dsid=open('work._ms_raw','I');
+512         row=0;
+513         do while(fetch(dsid)=0);
+514          row+1;
+515          do col=1 to attrn(dsid,'NVARS');
+516           if vartype(dsid,col)='C' then cell=strip(getvarc(dsid,col));
+517           else cell=strip(put(getvarn(dsid,col),best32.));
+518           if cell not in ('','.') then output;
+519          end;
+520         end;
+521         rc=close(dsid);
+10                                                            SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+522         keep row col cell;
+523         stop;
+524        run;
+525        proc sql;
+526         create table work._ms_heads as
+527         select row,col,upcase(cell) as kind
+528         from work._ms_cells
+529         where upcase(cell) in ('NET CLAIMS PAID','NET CLAIMS INCURRED','累積自留已發生賠款','自留已付','自留未付');
+530         create table work._ms_hdr as
+531         select h.kind,h.row as title_row,h.col as start_col,c.col,
+532         input(scan(c.cell,1,' '),?? best32.) as dev
+533         from work._ms_heads h inner join work._ms_cells c
+534         on c.row=h.row+1 and c.col>h.col
+535         where h.kind in ('NET CLAIMS PAID','NET CLAIMS INCURRED','自留已付','自留未付')
+536         and prxmatch('/^[0-9]+\s+months?$/i',strip(c.cell))
+537         and not exists(select * from work._ms_cells z where z.row=c.row and z.col>h.col and z.col<c.col
+538         and not prxmatch('/^[0-9]+\s+months?$/i',strip(z.cell)))
+539         and c.col-h.col=calculated dev/12;
+540         create table work._ms_long as
+541         select h.kind,h.dev,a.cell as ay length=256,
+542         input(compress(b.cell,','),?? best32.) as amount
+543         from work._ms_hdr h inner join work._ms_cells a
+544         on a.col=h.start_col and a.row>h.title_row+1
+545         left join work._ms_cells b on b.row=a.row and b.col=h.col
+546         where ((h.kind in ('NET CLAIMS PAID','NET CLAIMS INCURRED') and prxmatch('/^<?[12][0-9]{3}$/',strip(a.cell)))
+547         or (h.kind in ('自留已付','自留未付') and prxmatch('/[12][0-9]{3}\s*AY/i',a.cell)))
+548         and not exists(select * from work._ms_heads z where z.col=h.start_col and z.row>h.title_row and z.row<=a.row);
+549         create table work._ms_bal as
+550         select a.cell as ay length=32,
+551         input(compress(p.cell,','),?? best32.) as prior,
+552         input(compress(q.cell,','),?? best32.) as current,
+553         input(compress(t.cell,','),?? best32.) as incurred
+554         from work._ms_heads h inner join work._ms_cells a
+555         on a.col=h.col and a.row>h.row+1
+556         left join work._ms_cells p on p.row=a.row and p.col=h.col+1
+557         left join work._ms_cells q on q.row=a.row and q.col=h.col+3
+558         left join work._ms_cells t on t.row=a.row and t.col=h.col+5
+559         where h.kind='累積自留已發生賠款' and h.row=(select min(row) from work._ms_heads where kind='累積自留已發生賠款')
+560         and prxmatch('/^<?[12][0-9]{3}$/',strip(a.cell))
+561         and not exists(select * from work._ms_heads z where z.col=h.col and z.row>h.row and z.row<=a.row);
+562        quit;
+563        proc sql noprint outobs=1;
+564         select substr(c.cell,prxmatch('/[12][0-9]{3}/',c.cell),4) into :cy trimmed
+565         from work._ms_heads h inner join work._ms_cells c on c.row=h.row+1 and c.col=h.col+3
+566         where h.kind='累積自留已發生賠款' and prxmatch('/[12][0-9]{3}/',c.cell)
+567         order by h.row;
+568        quit;
+569        proc sql noprint;
+570         select max(input(ay,?? best32.)),count(distinct case when substr(ay,1,1) ne '<' then ay end)
+571         into :sy trimmed,:ages trimmed from work._ms_long where kind='NET CLAIMS PAID';
+572        quit;
+573        %if %length(&cy)=0 or %length(&sy)=0 or &sy=. %then %do;
+574         %put ERROR: Missing triangle or cumulative year in &&sheet&i;
+575         %return;
+576        %end;
+577        %local target;
+578        %let target=&valuation_year;
+579        %if %length(&target)=0 %then %let target=%sysfunc(max(&sy,&cy));
+11                                                            SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+580        data work._ms_pb(keep=accident_year eval_year amount) work._ms_ib(keep=accident_year eval_year amount);
+581         set work._ms_bal;
+582         if substr(ay,1,1)='<' then accident_year=0;
+583         else accident_year=input(ay,4.);
+584         eval_year=&cy;
+585         if accident_year=&cy and missing(prior) then prior=0;
+586         if n(prior,current)=2 then do; amount=prior+current; output work._ms_pb; end;
+587         if not missing(incurred) then do; amount=incurred; output work._ms_ib; end;
+588        run;
+589        proc sort data=work._ms_long; by kind ay dev; run;
+590        proc transpose data=work._ms_long(where=(kind='NET CLAIMS PAID')) out=work._ms_p(drop=_name_) prefix=dev;
+591         by ay; id dev; var amount;
+592        run;
+593        proc transpose data=work._ms_long(where=(kind='NET CLAIMS INCURRED')) out=work._ms_i(drop=_name_) prefix=dev;
+594         by ay; id dev; var amount;
+595        run;
+596        proc sql;
+597         create table work._ms_l0 as
+598         select ay,dev, sum(case when kind='自留已付' then amount else . end) as delta,
+599         sum(case when kind='自留未付' then amount else . end) as balance
+600         from work._ms_long where kind in ('自留已付','自留未付') group by ay,dev order by ay,dev;
+601        quit;
+602        data work._ms_l;
+603         set work._ms_l0;
+604         by ay;
+605         retain paid outstanding;
+606         if first.ay then do; paid=0; outstanding=0; end;
+607         paid=sum(paid,delta);
+608         if not missing(balance) then outstanding=balance;
+609         incurred=paid+outstanding;
+610         accident_year=input(substr(ay,prxmatch('/[12][0-9]{3}\s*AY/i',ay),4),4.);
+611         dev_month=dev;
+612         output;
+613         if last.ay then do dev_month=dev+12 to 12*(&ages+1) by 12; output; end;
+614         keep accident_year dev_month paid incurred;
+615        run;
+616        %update_case_triangle(triangle=work._ms_p,out=work._ms_pt,ldf_out=work._ms_pl,valuation_year=&target,ay_count=&ages,cumul
+616      ! ative=work._ms_pb,selected=&selected,large=work._ms_l,large_kind=PAID);
+617        %update_case_triangle(triangle=work._ms_i,out=work._ms_it,ldf_out=work._ms_il,valuation_year=&target,ay_count=&ages,cumul
+617      ! ative=work._ms_ib,selected=&selected,large=work._ms_l,large_kind=INCURRED);
+618        %if %sysfunc(exist(work._ms_pt)) and %sysfunc(exist(work._ms_it)) and %sysfunc(exist(work._ms_pl)) and
+618      ! %sysfunc(exist(work._ms_il)) %then %do;
+619         %local j dest src;
+620         %do j=1 %to 4;
+621          %let dest=%scan(PAID_TRI INC_TRI PAID_LDF INC_LDF,&j);
+622          %let src=%scan(pt it pl il,&j);
+623          data work._ms_&src;
+624           length accounting_line $128;
+625           set work._ms_&src;
+626           accounting_line=symget("sheet&i");
+627          run;
+628          %if %sysfunc(exist(work.&dest)) %then %do;
+629           data work.&dest; set work.&dest work._ms_&src; run;
+630          %end;
+631          %else %do;
+632           data work.&dest; set work._ms_&src; run;
+633          %end;
+634         %end;
+12                                                            SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+635        %end;
+636        %mend;
+637        %macro all_sheets;
+638        libname src xlsx "&excel" access=readonly;
+639        proc sql noprint;
+640         select count(*) into :ns trimmed from dictionary.tables where libname='SRC' and memtype='DATA';
+641         select memname into :sheet1-:sheet9999 from dictionary.tables where libname='SRC' and memtype='DATA';
+642        quit;
+643        libname src clear;
+644        proc datasets library=work nolist nowarn;
+645         delete PAID_TRI INC_TRI PAID_LDF INC_LDF;
+646        quit;
+647        %do i=1 %to &ns;
+648         %one_sheet;
+649         proc datasets library=work nolist nowarn;
+650         delete _ms_:;
+651         quit;
+652        %end;
+653        %mend;
+654        %all_sheets;
 NOTE: Libref SRC was successfully assigned as follows: 
       Engine:        XLSX 
       Physical Name: C:\Users\115059\Desktop\賠款準備金\SAS測試\多險種測試.xlsx
-35         proc sql noprint;
-36             select count(*) into :ns trimmed
-37             from dictionary.tables where libname='SRC' and memtype='DATA';
-38             select memname into :sheet1-:sheet9999
-39             from dictionary.tables where libname='SRC' and memtype='DATA';
-40         quit;
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.00 秒
+      cpu time            0.01 秒
+      
+
+NOTE: Libref SRC has been deassigned.
+NOTE: Deleting WORK.PAID_TRI (memtype=DATA).
+NOTE: Deleting WORK.INC_TRI (memtype=DATA).
+NOTE: Deleting WORK.PAID_LDF (memtype=DATA).
+NOTE: Deleting WORK.INC_LDF (memtype=DATA).
+NOTE: PROCEDURE DATASETS used (Total process time):
+      real time           0.03 秒
+      cpu time            0.00 秒
+      
+
+
+NOTE: One or more variables were converted because the data type is not supported by the V9 engine. For more details, run with 
+      options MSGLEVEL=I.
+NOTE: The import data set has 107 observations and 50 variables.
+NOTE: WORK._MS_RAW 資料集已成功建立。
+NOTE: PROCEDURE IMPORT used (Total process time):
+      real time           0.04 秒
+      cpu time            0.04 秒
+      
+
+
+NOTE: The data set WORK._MS_CELLS has 1564 observations and 3 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+NOTE: Table WORK._MS_HEADS created, with 10 rows and 3 columns.
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+13                                                            SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+654                                                                                                create table work._ms_hdr as
+654      ! select h.kind,h.row as title_row,h.col as start_col,c.col,  input(scan(c.cell,1,' '),?? best32.) as dev  from
+                                                                                                 _
+                                                                                                 22
+                                                                                                 200
+654      ! work._ms_heads h inner join
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: PROC SQL set option NOEXEC and will continue to check the syntax of statements.
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654          create table work._ms_long as  select h.kind,h.dev,a.cell as ay length=256,  input(compress(b.cell,','),?? best32.) as
+
+_                                                                                                                                   
+
+22
+
+200
+654      ! amount  from
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654         ay length=32,   input(compress(p.cell,','),?? best32.) as prior,  input(compress(q.cell,','),?? best32.) as current,
+                                                        _                                                 _
+_                                                                                                                                   
+                                                        22                                                22
+22                                                                                                          
+                                                        200                                               200
+200                                                                                                          
+654      ! input(compress(t.cell,','),?? best32.) as incurred  from work._ms_heads h inner join work._ms_cells a  on a.col=h.col and
+654      !  a.row>h.row+1
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: The SAS System stopped processing this step because of errors.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.02 秒
+      cpu time            0.00 秒
+      
+
+
+NOTE: The query as specified involves ordering by an item that doesn't appear in its SELECT clause.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.02 秒
+      cpu time            0.03 秒
+      
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654          select max(input(ay,?? best32.)),count(distinct case when substr(ay,1,1) ne '<' then ay end)  into :sy trimmed,:ages
+                                  _
+                                  22
+                                  200
+654      ! trimmed from work._ms_long where kind='NET CLAIMS PAID'; quit;
+ERROR 22-322: Expecting 格式名稱.  
+14                                                            SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: PROC SQL set option NOEXEC and will continue to check the syntax of statements.
+NOTE: The SAS System stopped processing this step because of errors.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.00 秒
+      cpu time            0.00 秒
+      
+ERROR: Missing triangle or cumulative year in 1
+
+NOTE: Deleting WORK._MS_CELLS (memtype=DATA).
+NOTE: Deleting WORK._MS_HEADS (memtype=DATA).
+NOTE: Deleting WORK._MS_RAW (memtype=DATA).
+NOTE: PROCEDURE DATASETS used (Total process time):
+      real time           0.02 秒
+      cpu time            0.01 秒
+      
+
+
+NOTE: One or more variables were converted because the data type is not supported by the V9 engine. For more details, run with 
+      options MSGLEVEL=I.
+NOTE: The import data set has 99 observations and 50 variables.
+NOTE: WORK._MS_RAW 資料集已成功建立。
+NOTE: PROCEDURE IMPORT used (Total process time):
+      real time           0.04 秒
+      cpu time            0.03 秒
+      
+
+
+NOTE: The data set WORK._MS_CELLS has 1474 observations and 3 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.00 秒
+      
+
+NOTE: Table WORK._MS_HEADS created, with 8 rows and 3 columns.
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654                                                                                                create table work._ms_hdr as
+654      ! select h.kind,h.row as title_row,h.col as start_col,c.col,  input(scan(c.cell,1,' '),?? best32.) as dev  from
+                                                                                                 _
+                                                                                                 22
+                                                                                                 200
+654      ! work._ms_heads h inner join
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: PROC SQL set option NOEXEC and will continue to check the syntax of statements.
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654          create table work._ms_long as  select h.kind,h.dev,a.cell as ay length=256,  input(compress(b.cell,','),?? best32.) as
+
+_                                                                                                                                   
+
+22
+
+200
+15                                                            SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+654      ! amount  from
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654         ay length=32,   input(compress(p.cell,','),?? best32.) as prior,  input(compress(q.cell,','),?? best32.) as current,
+                                                        _                                                 _
+_                                                                                                                                   
+                                                        22                                                22
+22                                                                                                          
+                                                        200                                               200
+200                                                                                                          
+654      ! input(compress(t.cell,','),?? best32.) as incurred  from work._ms_heads h inner join work._ms_cells a  on a.col=h.col and
+654      !  a.row>h.row+1
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: The SAS System stopped processing this step because of errors.
 NOTE: PROCEDURE SQL used (Total process time):
       real time           0.01 秒
       cpu time            0.00 秒
       
 
-41         libname src clear;
-NOTE: Libref SRC has been deassigned.
-ERROR: Macro SCAN has been given a reserved name.
-ERROR: A dummy macro will be compiled.
-42         
-43         %macro scan;
-44         %do i=1 %to &ns;
-45             proc import datafile="&excel" out=work._sheet dbms=xlsx replace;
-46                 sheet="&&sheet&i";
-2                                                             SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
 
-47                 getnames=no;
-48             run;
-49             %if &syserr <= 4 %then %do;
-50                 data _null_;
-51                     length cell $512 sheet $128 kind $40;
-52                     sheet=symget("sheet&i");
-53                     dsid=open('work._sheet','I');
-54                     if dsid<=0 then stop;
-55                     row=0;
-56                     do while(fetch(dsid)=0);
-57                         row+1;
-58                         do col=1 to attrn(dsid,'NVARS');
-59                             if vartype(dsid,col)='C' then cell=strip(getvarc(dsid,col));
-60                             else cell=strip(put(getvarn(dsid,col),best32.));
-61                             kind='';
-62                             select(upcase(cell));
-63                                 when('NET CLAIMS PAID') kind='PAID';
-64                                 when('NET CLAIMS INCURRED') kind='INCURRED';
-65                                 when('累積自留已發生賠款') kind='CUMULATIVE';
-66                                 when('自留已付') kind='LARGE PAID';
-67                                 when('自留未付') kind='LARGE OUTSTANDING';
-68                                 when('ACCIDENT YEAR') kind='AY HEADER';
-69                                 otherwise;
-70                             end;
-71                             if not missing(kind) then put sheet= row= col= kind=;
-72                         end;
-73                     end;
-74                     rc=close(dsid);
-75                     stop;
-76                 run;
-77             %end;
-78             proc datasets library=work nolist nowarn;
-79                 delete _sheet;
-80             quit;
-81         %end;
-82         %mend;
-83         %scan;
-ERROR: Expected open parenthesis after macro function name not found.
-84         
-85         %LET _CLIENTTASKLABEL=;
-86         %LET _CLIENTPROCESSFLOWNAME=;
-87         %LET _CLIENTPROJECTPATH=;
-88         %LET _CLIENTPROJECTPATHHOST=;
-89         %LET _CLIENTPROJECTNAME=;
-90         %LET _SASPROGRAMFILE=;
-91         %LET _SASPROGRAMFILEHOST=;
-92         
-93         ;*';*";*/;quit;run;
-94         ODS _ALL_ CLOSE;
-95         
-96         
-97         QUIT; RUN;
-98         
+NOTE: The query as specified involves ordering by an item that doesn't appear in its SELECT clause.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654          select max(input(ay,?? best32.)),count(distinct case when substr(ay,1,1) ne '<' then ay end)  into :sy trimmed,:ages
+                                  _
+                                  22
+                                  200
+654      ! trimmed from work._ms_long where kind='NET CLAIMS PAID'; quit;
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: PROC SQL set option NOEXEC and will continue to check the syntax of statements.
+NOTE: The SAS System stopped processing this step because of errors.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.00 秒
+      cpu time            0.01 秒
+      
+ERROR: Missing triangle or cumulative year in 2
+
+NOTE: Deleting WORK._MS_CELLS (memtype=DATA).
+NOTE: Deleting WORK._MS_HEADS (memtype=DATA).
+NOTE: Deleting WORK._MS_RAW (memtype=DATA).
+NOTE: PROCEDURE DATASETS used (Total process time):
+      real time           0.02 秒
+      cpu time            0.00 秒
+      
+
+16                                                            SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+
+NOTE: One or more variables were converted because the data type is not supported by the V9 engine. For more details, run with 
+      options MSGLEVEL=I.
+NOTE: The import data set has 112 observations and 50 variables.
+NOTE: WORK._MS_RAW 資料集已成功建立。
+NOTE: PROCEDURE IMPORT used (Total process time):
+      real time           0.05 秒
+      cpu time            0.04 秒
+      
+
+
+NOTE: The data set WORK._MS_CELLS has 1605 observations and 3 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.00 秒
+      
+
+NOTE: Table WORK._MS_HEADS created, with 10 rows and 3 columns.
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654                                                                                                create table work._ms_hdr as
+654      ! select h.kind,h.row as title_row,h.col as start_col,c.col,  input(scan(c.cell,1,' '),?? best32.) as dev  from
+                                                                                                 _
+                                                                                                 22
+                                                                                                 200
+654      ! work._ms_heads h inner join
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: PROC SQL set option NOEXEC and will continue to check the syntax of statements.
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654          create table work._ms_long as  select h.kind,h.dev,a.cell as ay length=256,  input(compress(b.cell,','),?? best32.) as
+
+_                                                                                                                                   
+
+22
+
+200
+654      ! amount  from
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654         ay length=32,   input(compress(p.cell,','),?? best32.) as prior,  input(compress(q.cell,','),?? best32.) as current,
+                                                        _                                                 _
+_                                                                                                                                   
+                                                        22                                                22
+22                                                                                                          
+                                                        200                                               200
+200                                                                                                          
+654      ! input(compress(t.cell,','),?? best32.) as incurred  from work._ms_heads h inner join work._ms_cells a  on a.col=h.col and
+654      !  a.row>h.row+1
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+17                                                            SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+NOTE: The SAS System stopped processing this step because of errors.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+
+NOTE: The query as specified involves ordering by an item that doesn't appear in its SELECT clause.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654          select max(input(ay,?? best32.)),count(distinct case when substr(ay,1,1) ne '<' then ay end)  into :sy trimmed,:ages
+                                  _
+                                  22
+                                  200
+654      ! trimmed from work._ms_long where kind='NET CLAIMS PAID'; quit;
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: PROC SQL set option NOEXEC and will continue to check the syntax of statements.
+NOTE: The SAS System stopped processing this step because of errors.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.00 秒
+      cpu time            0.01 秒
+      
+ERROR: Missing triangle or cumulative year in 25
+
+NOTE: Deleting WORK._MS_CELLS (memtype=DATA).
+NOTE: Deleting WORK._MS_HEADS (memtype=DATA).
+NOTE: Deleting WORK._MS_RAW (memtype=DATA).
+NOTE: PROCEDURE DATASETS used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+
+NOTE: One or more variables were converted because the data type is not supported by the V9 engine. For more details, run with 
+      options MSGLEVEL=I.
+NOTE: The import data set has 120 observations and 50 variables.
+NOTE: WORK._MS_RAW 資料集已成功建立。
+NOTE: PROCEDURE IMPORT used (Total process time):
+      real time           0.04 秒
+      cpu time            0.03 秒
+      
+
+
+NOTE: The data set WORK._MS_CELLS has 1673 observations and 3 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.00 秒
+      
+
+NOTE: Table WORK._MS_HEADS created, with 10 rows and 3 columns.
+
+18                                                            SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654                                                                                                create table work._ms_hdr as
+654      ! select h.kind,h.row as title_row,h.col as start_col,c.col,  input(scan(c.cell,1,' '),?? best32.) as dev  from
+                                                                                                 _
+                                                                                                 22
+                                                                                                 200
+654      ! work._ms_heads h inner join
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: PROC SQL set option NOEXEC and will continue to check the syntax of statements.
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654          create table work._ms_long as  select h.kind,h.dev,a.cell as ay length=256,  input(compress(b.cell,','),?? best32.) as
+
+_                                                                                                                                   
+
+22
+
+200
+654      ! amount  from
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654         ay length=32,   input(compress(p.cell,','),?? best32.) as prior,  input(compress(q.cell,','),?? best32.) as current,
+                                                        _                                                 _
+_                                                                                                                                   
+                                                        22                                                22
+22                                                                                                          
+                                                        200                                               200
+200                                                                                                          
+654      ! input(compress(t.cell,','),?? best32.) as incurred  from work._ms_heads h inner join work._ms_cells a  on a.col=h.col and
+654      !  a.row>h.row+1
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: The SAS System stopped processing this step because of errors.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+
+NOTE: The query as specified involves ordering by an item that doesn't appear in its SELECT clause.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654          select max(input(ay,?? best32.)),count(distinct case when substr(ay,1,1) ne '<' then ay end)  into :sy trimmed,:ages
+                                  _
+                                  22
+                                  200
+654      ! trimmed from work._ms_long where kind='NET CLAIMS PAID'; quit;
+19                                                            SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: PROC SQL set option NOEXEC and will continue to check the syntax of statements.
+NOTE: The SAS System stopped processing this step because of errors.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.00 秒
+      cpu time            0.01 秒
+      
+ERROR: Missing triangle or cumulative year in 280+281
+
+NOTE: Deleting WORK._MS_CELLS (memtype=DATA).
+NOTE: Deleting WORK._MS_HEADS (memtype=DATA).
+NOTE: Deleting WORK._MS_RAW (memtype=DATA).
+NOTE: PROCEDURE DATASETS used (Total process time):
+      real time           0.02 秒
+      cpu time            0.03 秒
+      
+
+
+NOTE: One or more variables were converted because the data type is not supported by the V9 engine. For more details, run with 
+      options MSGLEVEL=I.
+NOTE: The import data set has 141 observations and 50 variables.
+NOTE: WORK._MS_RAW 資料集已成功建立。
+NOTE: PROCEDURE IMPORT used (Total process time):
+      real time           0.04 秒
+      cpu time            0.03 秒
+      
+
+
+NOTE: The data set WORK._MS_CELLS has 1701 observations and 3 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+NOTE: Table WORK._MS_HEADS created, with 10 rows and 3 columns.
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654                                                                                                create table work._ms_hdr as
+654      ! select h.kind,h.row as title_row,h.col as start_col,c.col,  input(scan(c.cell,1,' '),?? best32.) as dev  from
+                                                                                                 _
+                                                                                                 22
+                                                                                                 200
+654      ! work._ms_heads h inner join
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: PROC SQL set option NOEXEC and will continue to check the syntax of statements.
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654          create table work._ms_long as  select h.kind,h.dev,a.cell as ay length=256,  input(compress(b.cell,','),?? best32.) as
+
+_                                                                                                                                   
+
+22
+
+20                                                            SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+200
+654      ! amount  from
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654         ay length=32,   input(compress(p.cell,','),?? best32.) as prior,  input(compress(q.cell,','),?? best32.) as current,
+                                                        _                                                 _
+_                                                                                                                                   
+                                                        22                                                22
+22                                                                                                          
+                                                        200                                               200
+200                                                                                                          
+654      ! input(compress(t.cell,','),?? best32.) as incurred  from work._ms_heads h inner join work._ms_cells a  on a.col=h.col and
+654      !  a.row>h.row+1
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: The SAS System stopped processing this step because of errors.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.01 秒
+      cpu time            0.00 秒
+      
+
+
+NOTE: The query as specified involves ordering by an item that doesn't appear in its SELECT clause.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654          select max(input(ay,?? best32.)),count(distinct case when substr(ay,1,1) ne '<' then ay end)  into :sy trimmed,:ages
+                                  _
+                                  22
+                                  200
+654      ! trimmed from work._ms_long where kind='NET CLAIMS PAID'; quit;
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: PROC SQL set option NOEXEC and will continue to check the syntax of statements.
+NOTE: The SAS System stopped processing this step because of errors.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.00 秒
+      cpu time            0.00 秒
+      
+ERROR: Missing triangle or cumulative year in 3
+
+NOTE: Deleting WORK._MS_CELLS (memtype=DATA).
+NOTE: Deleting WORK._MS_HEADS (memtype=DATA).
+NOTE: Deleting WORK._MS_RAW (memtype=DATA).
+NOTE: PROCEDURE DATASETS used (Total process time):
+      real time           0.01 秒
+      cpu time            0.04 秒
+      
+21                                                            SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+
+
+NOTE: One or more variables were converted because the data type is not supported by the V9 engine. For more details, run with 
+      options MSGLEVEL=I.
+NOTE: The import data set has 99 observations and 50 variables.
+NOTE: WORK._MS_RAW 資料集已成功建立。
+NOTE: PROCEDURE IMPORT used (Total process time):
+      real time           0.04 秒
+      cpu time            0.03 秒
+      
+
+
+NOTE: The data set WORK._MS_CELLS has 1472 observations and 3 variables.
+NOTE: DATA 陳述式 used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+NOTE: Table WORK._MS_HEADS created, with 8 rows and 3 columns.
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654                                                                                                create table work._ms_hdr as
+654      ! select h.kind,h.row as title_row,h.col as start_col,c.col,  input(scan(c.cell,1,' '),?? best32.) as dev  from
+                                                                                                 _
+                                                                                                 22
+                                                                                                 200
+654      ! work._ms_heads h inner join
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: PROC SQL set option NOEXEC and will continue to check the syntax of statements.
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654          create table work._ms_long as  select h.kind,h.dev,a.cell as ay length=256,  input(compress(b.cell,','),?? best32.) as
+
+_                                                                                                                                   
+
+22
+
+200
+654      ! amount  from
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654         ay length=32,   input(compress(p.cell,','),?? best32.) as prior,  input(compress(q.cell,','),?? best32.) as current,
+                                                        _                                                 _
+_                                                                                                                                   
+                                                        22                                                22
+22                                                                                                          
+                                                        200                                               200
+200                                                                                                          
+654      ! input(compress(t.cell,','),?? best32.) as incurred  from work._ms_heads h inner join work._ms_cells a  on a.col=h.col and
+654      !  a.row>h.row+1
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+22                                                            SAS 系統                        2026年12月18日 星期五 下午04時21分15秒
+
+
+NOTE: The SAS System stopped processing this step because of errors.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.01 秒
+      cpu time            0.00 秒
+      
+
+
+NOTE: The query as specified involves ordering by an item that doesn't appear in its SELECT clause.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.01 秒
+      cpu time            0.01 秒
+      
+
+NOTE: Line generated by the invoked macro "ONE_SHEET".
+654          select max(input(ay,?? best32.)),count(distinct case when substr(ay,1,1) ne '<' then ay end)  into :sy trimmed,:ages
+                                  _
+                                  22
+                                  200
+654      ! trimmed from work._ms_long where kind='NET CLAIMS PAID'; quit;
+ERROR 22-322: Expecting 格式名稱.  
+
+ERROR 200-322: The symbol is not recognized and will be ignored.
+
+NOTE: PROC SQL set option NOEXEC and will continue to check the syntax of statements.
+NOTE: The SAS System stopped processing this step because of errors.
+NOTE: PROCEDURE SQL used (Total process time):
+      real time           0.00 秒
+      cpu time            0.00 秒
+      
+ERROR: Missing triangle or cumulative year in 4
+
+NOTE: Deleting WORK._MS_CELLS (memtype=DATA).
+NOTE: Deleting WORK._MS_HEADS (memtype=DATA).
+NOTE: Deleting WORK._MS_RAW (memtype=DATA).
+NOTE: PROCEDURE DATASETS used (Total process time):
+      real time           0.02 秒
+      cpu time            0.03 秒
+      
+
+655        
+656        %LET _CLIENTTASKLABEL=;
+657        %LET _CLIENTPROCESSFLOWNAME=;
+658        %LET _CLIENTPROJECTPATH=;
+659        %LET _CLIENTPROJECTPATHHOST=;
+660        %LET _CLIENTPROJECTNAME=;
+661        %LET _SASPROGRAMFILE=;
+662        %LET _SASPROGRAMFILEHOST=;
+663        
+664        ;*';*";*/;quit;run;
+665        ODS _ALL_ CLOSE;
+666        
+667        
+668        QUIT; RUN;
+669        
